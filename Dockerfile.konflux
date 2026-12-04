@@ -22,6 +22,8 @@ RUN CGO_ENABLED=${CGO_ENABLED} GOEXPERIMENT=${GOEXPERIMENT} GOOS=${TARGETOS:-lin
 
 FROM --platform=$TARGETPLATFORM registry.redhat.io/ubi9/ubi-minimal-pqc:9.8@sha256:d638f3b49b79575329aacdae2739f954effe2467c12147711e73445c4fc97819
 
+LABEL cpe="cpe:/a:redhat:openshift_ai:3.6::el9"
+
 WORKDIR /
 
 COPY --from=builder /app/manager /manager
