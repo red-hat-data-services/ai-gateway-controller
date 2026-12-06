@@ -1,0 +1,49 @@
+# The OpenShift provider reaches the API server for OAuth discovery and to
+# validate sessions against user.openshift.io/v1 users/~, trusting the service
+# account CA (ca.crt). That needs the projected service account volume, and no
+# --provider-ca-file: setting one replaces the service account CA.
+- op: replace
+  path: /spec/template/spec/automountServiceAccountToken
+  value: true
+- op: replace
+  path: /spec/template/spec/containers/0/args
+  value:
+    - --https-address=0.0.0.0:4180
+    # Plain HTTP stays on loopback; only TLS is reachable in-cluster.
+    - --http-address=127.0.0.1:4181
+    - --metrics-address=0.0.0.0:9000
+    - --tls-cert-file=/etc/tls/private/tls.crt
+    - --tls-key-file=/etc/tls/private/tls.key
+    - --tls-min-version=TLS1.2
+    - --provider=openshift
+    # user:full matches the RHOAI dashboard gateway: the portal BFF calls the
+    # Kubernetes API and maas-api with the user's token.
+    - --scope=user:full
+    - --email-domain=*
+    - --upstream=static://200
+    - --reverse-proxy=true
+    - --skip-provider-button
+    - --pass-access-token=true
+    - --set-xauthrequest=true
+    - --use-system-trust-store=true
+    - --ssl-insecure-skip-verify=false
+    - --redirect-url=CONSUMER_PORTAL_REDIRECT_URL
+    - --cookie-domain=CONSUMER_PORTAL_COOKIE_DOMAIN
+    - --cookie-name=_maas_consumer_proxy
+    - --cookie-expire=CONSUMER_PORTAL_COOKIE_EXPIRE
+    - --cookie-refresh=CONSUMER_PORTAL_COOKIE_REFRESH
+    - --cookie-secure=true
+    - --cookie-httponly=true
+    - --cookie-samesite=lax
+# The controller-generated OpenShift credentials live in their own Secret so
+# the OIDC credentials Secret (possibly administrator-provided) is never
+# touched by a mode switch.
+- op: replace
+  path: /spec/template/spec/containers/0/env/0/valueFrom/secretKeyRef/name
+  value: maas-consumer-portal-auth-proxy-oauth-creds
+- op: replace
+  path: /spec/template/spec/containers/0/env/1/valueFrom/secretKeyRef/name
+  value: maas-consumer-portal-auth-proxy-oauth-creds
+- op: replace
+  path: /spec/template/spec/containers/0/env/2/valueFrom/secretKeyRef/name
+  value: maas-consumer-portal-auth-proxy-oauth-creds

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -101,9 +103,9 @@ func TestDeletedProviderReferenceDoesNotBlockTenantOverlayReadiness(t *testing.T
 	model := &v1alpha1.ExternalModel{
 		ObjectMeta: metav1.ObjectMeta{Name: "model", Namespace: namespace},
 		Spec: v1alpha1.ExternalModelSpec{ExternalProviderRefs: []v1alpha1.ExternalProviderRef{
-			{Ref: v1alpha1.ExternalProviderReference{Name: "live"}, TargetModel: "gpt", APIFormat: "openai-chat", Path: "/v1/chat/completions"},
-			{Ref: v1alpha1.ExternalProviderReference{Name: "deleted"}, TargetModel: "gpt", APIFormat: "openai-chat", Path: "/v1/chat/completions"},
-			{Ref: v1alpha1.ExternalProviderReference{Name: "later"}, TargetModel: "gpt", APIFormat: "openai-chat", Path: "/v1/chat/completions"},
+			{Ref: v1alpha1.ExternalProviderReference{Name: "live"}, TargetModel: "model", APIFormat: "openai-chat", Path: "/v1/chat/completions"},
+			{Ref: v1alpha1.ExternalProviderReference{Name: "deleted"}, TargetModel: "model", APIFormat: "openai-chat", Path: "/v1/chat/completions"},
+			{Ref: v1alpha1.ExternalProviderReference{Name: "later"}, TargetModel: "model", APIFormat: "openai-chat", Path: "/v1/chat/completions"},
 		}},
 	}
 	provider := func(name string) *v1alpha1.ExternalProvider {
@@ -273,12 +275,12 @@ func TestExternalModelRuntimeExcludesDeletingModels(t *testing.T) {
 	}
 	model := &v1alpha1.ExternalModel{ObjectMeta: metav1.ObjectMeta{Name: "active", Namespace: namespace},
 		Spec: v1alpha1.ExternalModelSpec{ExternalProviderRefs: []v1alpha1.ExternalProviderRef{{
-			Ref: v1alpha1.ExternalProviderReference{Name: provider.Name}, TargetModel: "gpt", APIFormat: "openai-chat", Path: "/v1/chat/completions",
+			Ref: v1alpha1.ExternalProviderReference{Name: provider.Name}, TargetModel: "active", APIFormat: "openai-chat", Path: "/v1/chat/completions",
 		}}}}
 	deleting := &v1alpha1.ExternalModel{ObjectMeta: metav1.ObjectMeta{Name: "deleting", Namespace: namespace,
 		DeletionTimestamp: &metav1.Time{Time: time.Now()}, Finalizers: []string{"test-cleanup"}},
 		Spec: v1alpha1.ExternalModelSpec{ExternalProviderRefs: []v1alpha1.ExternalProviderRef{{
-			Ref: v1alpha1.ExternalProviderReference{Name: provider.Name}, TargetModel: "gpt", APIFormat: "openai-chat", Path: "/v1/chat/completions",
+			Ref: v1alpha1.ExternalProviderReference{Name: provider.Name}, TargetModel: "deleting", APIFormat: "openai-chat", Path: "/v1/chat/completions",
 		}}}}
 	fakeClient := fake.NewClientBuilder().WithScheme(mtcSchemeForTests()).WithObjects(model, deleting, provider).Build()
 	r := &Reconciler{Client: fakeClient}
@@ -300,15 +302,39 @@ func TestMissingHomeProviderKeepsRuntimeConfiguration(t *testing.T) {
 	set, err := resolver.ResolveAllWithAPITranslation([]*v1alpha1.ExternalModel{{
 		ObjectMeta: metav1.ObjectMeta{Name: "home", Namespace: "tenant-ns"},
 		Spec: v1alpha1.ExternalModelSpec{ExternalProviderRefs: []v1alpha1.ExternalProviderRef{{
-			Ref: v1alpha1.ExternalProviderReference{Name: "missing"}, TargetModel: "gpt", APIFormat: "openai-chat", Path: "/v1/chat/completions",
+			Ref: v1alpha1.ExternalProviderReference{Name: "missing"}, TargetModel: "home", APIFormat: "openai-chat", Path: "/v1/chat/completions",
 		}}},
 	}}, nil, false)
-	if !errors.Is(err, resolver.ErrNoRoutes) || allRuntimeRoutesExcludedByPolicy(set) {
-		t.Fatalf("missing provider: error = %v, policyExcludedOnly = %t", err, allRuntimeRoutesExcludedByPolicy(set))
+	if !errors.Is(err, resolver.ErrNoRoutes) || set.ExcludedByPolicy() {
+		t.Fatalf("missing provider: error = %v, policyExcludedOnly = %t", err, set.ExcludedByPolicy())
 	}
 	attachment := []envelope.Candidate{{StableID: "attached/model/provider"}}
-	if _, err := combineRuntimeCandidates(nil, attachment, err, allRuntimeRoutesExcludedByPolicy(set)); !errors.Is(err, resolver.ErrNoRoutes) {
+	if _, err := combineRuntimeCandidates(nil, attachment, err, set.ExcludedByPolicy()); !errors.Is(err, resolver.ErrNoRoutes) {
 		t.Fatalf("missing home provider with attachment error = %v, want ErrNoRoutes to retain last config", err)
+	}
+}
+
+func TestRejectedHomeModelKeepsAttachedRuntimeCandidates(t *testing.T) {
+	provider := &v1alpha1.ExternalProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "provider", Namespace: "tenant-ns"},
+		Spec: v1alpha1.ExternalProviderSpec{Provider: "openai", Endpoint: "provider.example.com",
+			Auth: v1alpha1.AuthConfig{Type: "apikey", SecretRef: v1alpha1.NameReference{Name: "provider-key"}}},
+		Status: v1alpha1.ExternalProviderStatus{Phase: resolver.PhaseReady},
+	}
+	ref := v1alpha1.ExternalProviderRef{Ref: v1alpha1.ExternalProviderReference{Name: provider.Name},
+		TargetModel: "home", APIFormat: "openai-chat", Path: "/v1/chat/completions"}
+	// Two active references to one provider reject the model.
+	set, err := resolver.ResolveAllWithAPITranslation([]*v1alpha1.ExternalModel{{
+		ObjectMeta: metav1.ObjectMeta{Name: "home", Namespace: "tenant-ns"},
+		Spec:       v1alpha1.ExternalModelSpec{ExternalProviderRefs: []v1alpha1.ExternalProviderRef{ref, ref}},
+	}}, []*v1alpha1.ExternalProvider{provider}, false)
+	if !errors.Is(err, resolver.ErrNoRoutes) || set.Models[0].Rejected == nil || !set.ExcludedByPolicy() {
+		t.Fatalf("rejected model: error = %v, policyExcludedOnly = %t", err, set.ExcludedByPolicy())
+	}
+	attachment := []envelope.Candidate{{StableID: "attached/model/provider"}}
+	candidates, err := combineRuntimeCandidates(nil, attachment, err, set.ExcludedByPolicy())
+	if err != nil || len(candidates) != 1 || candidates[0].StableID != attachment[0].StableID {
+		t.Fatalf("rejected home model with attachment = %#v, err=%v; want the attachment only", candidates, err)
 	}
 }
 
@@ -613,7 +639,7 @@ func TestReconcileAddsFinalizerAndRequeuesWhenGatewayRefMissing(t *testing.T) {
 func TestReconcileAppliesWhenPendingWithGatewayRef(t *testing.T) {
 	requireManifests(t)
 	scheme := mtcSchemeForTests()
-	mtc := withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusCleanupComplete)
+	mtc := withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusSteady)
 	aitenant := newAITenantOwner("redteam", "ai-tenants", "Pending", "my-gateway", "tenant-ns", "tenant-ns")
 	rec := &recorder{}
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, newGateway("my-gateway", "tenant-ns")).WithInterceptorFuncs(rec.funcs()).Build()
@@ -646,7 +672,7 @@ func TestReconcileAppliesWhenPendingWithGatewayRef(t *testing.T) {
 func TestReconcileAppliesSharedResourcesWithOnlyDisabledMessagesModel(t *testing.T) {
 	requireManifests(t)
 	const namespace = "tenant-ns"
-	mtc := withMarker(newMTC(namespace, "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusCleanupComplete)
+	mtc := withMarker(newMTC(namespace, "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusSteady)
 	if err := unstructured.SetNestedMap(mtc.Object, map[string]any{"enabled": false}, "spec", "apiTranslation"); err != nil {
 		t.Fatal(err)
 	}
@@ -897,7 +923,7 @@ func TestAITenantGenerationFenceForApply(t *testing.T) {
 func TestReconcileRefusesWhenAITenantReplacedBeforeApply(t *testing.T) {
 	requireManifests(t)
 	scheme := mtcSchemeForTests()
-	mtc := withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusCleanupComplete)
+	mtc := withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusSteady)
 	aitenant := newAITenantOwner(DefaultAITenantName, "ai-tenants", AITenantPhaseActive, "my-gateway", DefaultAITenantName, DefaultAITenantName)
 	aitenant.SetUID(types.UID("uid-1"))
 
@@ -940,7 +966,7 @@ func TestReconcileRefusesWhenAITenantReplacedBeforeApply(t *testing.T) {
 func TestReconcileUsesLiveReadNotStaleCache(t *testing.T) {
 	requireManifests(t)
 	scheme := mtcSchemeForTests()
-	mtc := withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusCleanupComplete)
+	mtc := withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusSteady)
 	aitenant := newAITenantOwner(DefaultAITenantName, "ai-tenants", AITenantPhaseActive, "my-gateway", DefaultAITenantName, DefaultAITenantName)
 	aitenant.SetUID(types.UID("uid-1"))
 	gw := newGateway("my-gateway", DefaultAITenantName)
@@ -1011,8 +1037,10 @@ func TestReconcileWaitsForBlockedMigrationMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if res.RequeueAfter != constants.NotReadyRequeueInterval {
-		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, constants.NotReadyRequeueInterval)
+	// maas-controller ends the wait by writing cleanup-complete, which the
+	// MaasTenantConfig watch delivers; polling would only repeat this pass.
+	if res.RequeueAfter != 0 {
+		t.Fatalf("RequeueAfter = %v, want none while waiting for the handoff signal", res.RequeueAfter)
 	}
 	names, _, _ := rec.snapshot()
 	if len(names) != 0 {
@@ -1020,10 +1048,235 @@ func TestReconcileWaitsForBlockedMigrationMarker(t *testing.T) {
 	}
 }
 
+// TestReconcileBlockedPluginsMigrationWaitsForEvent covers the RHOAIENG-98846
+// gate: a leftover IPP plugins ConfigMap blocks the apply until the operator
+// sets AnnotationForcePayloadProcessingMigration, which the MaasTenantConfig
+// watch delivers, or changes or removes the ConfigMap, which the plugins
+// ConfigMap watch delivers. Neither needs a poll.
+func TestReconcileBlockedPluginsMigrationWaitsForEvent(t *testing.T) {
+	eventRecorder := events.NewFakeRecorder(10)
+	requireManifests(t)
+	scheme := mtcSchemeForTests()
+	mtc := withMTCFinalizer(withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusSteady))
+	aitenant := newAITenantOwner(DefaultAITenantName, "ai-tenants", AITenantPhaseActive, "my-gateway", DefaultAITenantName, DefaultAITenantName)
+	leftover := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        PayloadProcessingPluginsConfigMapForTenant(""),
+			Namespace:   DefaultAITenantName,
+			Annotations: map[string]string{AnnotationManaged: "false"},
+		},
+		Data: map[string]string{ippProcessingConfigKey: "kind: PayloadProcessorConfig\n"},
+	}
+	rec := &recorder{}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, leftover, newGateway("my-gateway", DefaultAITenantName)).WithInterceptorFuncs(rec.funcs()).Build()
+
+	r := &Reconciler{Client: fakeClient, APIReader: fakeClient, ManifestPath: manifestPath, Image: "img", MaaSAPIRouteNameBase: "maas-api-route", ResyncInterval: time.Minute, Recorder: eventRecorder}
+	res, err := r.Reconcile(t.Context(), mtcRequest(DefaultAITenantName))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Fatalf("RequeueAfter = %v, want none while the migration gate refuses", res.RequeueAfter)
+	}
+	names, _, _ := rec.snapshot()
+	if len(names) != 0 {
+		t.Fatalf("expected no praxis apply while the migration gate refuses, got %v", names)
+	}
+	// Nothing polls a refused gate, so the refusal is reported on the
+	// MaasTenantConfig for operators to find.
+	if len(eventRecorder.Events) != 1 {
+		t.Fatalf("events = %d, want one Warning naming the force annotation", len(eventRecorder.Events))
+	}
+	if event := <-eventRecorder.Events; !strings.Contains(event, reasonPluginsMigrationRefused) || !strings.Contains(event, AnnotationForcePayloadProcessingMigration) {
+		t.Fatalf("event = %q", event)
+	}
+}
+
+// TestReconcileBlockedPluginsMigrationPollsUntilCacheHoldsIt covers a gate
+// refusal on a ConfigMap the informer has not seen yet: a delete of an object
+// the informer never held produces no event, even after a relist, so the gate
+// polls until the cache holds the version that refused.
+func TestReconcileBlockedPluginsMigrationPollsUntilCacheHoldsIt(t *testing.T) {
+	requireManifests(t)
+	scheme := mtcSchemeForTests()
+	mtc := withMTCFinalizer(withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusSteady))
+	aitenant := newAITenantOwner(DefaultAITenantName, "ai-tenants", AITenantPhaseActive, "my-gateway", DefaultAITenantName, DefaultAITenantName)
+	leftover := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        PayloadProcessingPluginsConfigMapForTenant(""),
+			Namespace:   DefaultAITenantName,
+			Annotations: map[string]string{AnnotationManaged: "false"},
+		},
+		Data: map[string]string{ippProcessingConfigKey: "kind: PayloadProcessorConfig\n"},
+	}
+	rec := &recorder{}
+	cacheClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc.DeepCopy(), aitenant.DeepCopy(), newGateway("my-gateway", DefaultAITenantName)).WithInterceptorFuncs(rec.funcs()).Build()
+	liveClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, leftover, newGateway("my-gateway", DefaultAITenantName)).Build()
+
+	r := &Reconciler{Client: cacheClient, APIReader: liveClient, ManifestPath: manifestPath, Image: "img", MaaSAPIRouteNameBase: "maas-api-route", ResyncInterval: time.Minute}
+	res, err := r.Reconcile(t.Context(), mtcRequest(DefaultAITenantName))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.RequeueAfter != constants.NotReadyRequeueInterval {
+		t.Fatalf("RequeueAfter = %v, want %v while the cache lacks the refusing ConfigMap", res.RequeueAfter, constants.NotReadyRequeueInterval)
+	}
+	if names, _, _ := rec.snapshot(); len(names) != 0 {
+		t.Fatalf("expected no praxis apply while the migration gate refuses, got %v", names)
+	}
+}
+
+// TestReconcileBlockedPluginsMigrationPollsOnStaleCacheVersion covers the
+// cache holding an older version of the refusing ConfigMap: a delete of the
+// version the informer has not seen yet can still pass unseen, so the gate polls.
+func TestReconcileBlockedPluginsMigrationPollsOnStaleCacheVersion(t *testing.T) {
+	requireManifests(t)
+	scheme := mtcSchemeForTests()
+	mtc := withMTCFinalizer(withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusSteady))
+	aitenant := newAITenantOwner(DefaultAITenantName, "ai-tenants", AITenantPhaseActive, "my-gateway", DefaultAITenantName, DefaultAITenantName)
+	leftover := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        PayloadProcessingPluginsConfigMapForTenant(""),
+			Namespace:   DefaultAITenantName,
+			Annotations: map[string]string{AnnotationManaged: "false"},
+		},
+		Data: map[string]string{ippProcessingConfigKey: "kind: PayloadProcessorConfig\n"},
+	}
+	rec := &recorder{}
+	cacheClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc.DeepCopy(), aitenant.DeepCopy(), leftover.DeepCopy(), newGateway("my-gateway", DefaultAITenantName)).WithInterceptorFuncs(rec.funcs()).Build()
+	liveClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, leftover, newGateway("my-gateway", DefaultAITenantName)).Build()
+	// The live ConfigMap moves on; the cache still holds the previous version.
+	current := &corev1.ConfigMap{}
+	if err := liveClient.Get(t.Context(), client.ObjectKeyFromObject(leftover), current); err != nil {
+		t.Fatal(err)
+	}
+	current.Data["note"] = "edited"
+	if err := liveClient.Update(t.Context(), current); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &Reconciler{Client: cacheClient, APIReader: liveClient, ManifestPath: manifestPath, Image: "img", MaaSAPIRouteNameBase: "maas-api-route", ResyncInterval: time.Minute}
+	res, err := r.Reconcile(t.Context(), mtcRequest(DefaultAITenantName))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if res.RequeueAfter != constants.NotReadyRequeueInterval {
+		t.Fatalf("RequeueAfter = %v, want %v while the cache holds an older version", res.RequeueAfter, constants.NotReadyRequeueInterval)
+	}
+}
+
+// TestReconcileBlockedPluginsMigrationReturnsCacheErrors returns a failed
+// cached read of the refusing ConfigMap for retry instead of waiting on it.
+func TestReconcileBlockedPluginsMigrationReturnsCacheErrors(t *testing.T) {
+	requireManifests(t)
+	scheme := mtcSchemeForTests()
+	mtc := withMTCFinalizer(withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusSteady))
+	aitenant := newAITenantOwner(DefaultAITenantName, "ai-tenants", AITenantPhaseActive, "my-gateway", DefaultAITenantName, DefaultAITenantName)
+	leftover := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        PayloadProcessingPluginsConfigMapForTenant(""),
+			Namespace:   DefaultAITenantName,
+			Annotations: map[string]string{AnnotationManaged: "false"},
+		},
+		Data: map[string]string{ippProcessingConfigKey: "kind: PayloadProcessorConfig\n"},
+	}
+	cacheErr := errors.New("informer not synced")
+	funcs := (&recorder{}).funcs()
+	funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*corev1.ConfigMap); ok && key.Name == PayloadProcessingPluginsConfigMapForTenant("") {
+			return cacheErr
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}
+	cacheClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc.DeepCopy(), aitenant.DeepCopy(), newGateway("my-gateway", DefaultAITenantName)).WithInterceptorFuncs(funcs).Build()
+	liveClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, leftover, newGateway("my-gateway", DefaultAITenantName)).Build()
+
+	r := &Reconciler{Client: cacheClient, APIReader: liveClient, ManifestPath: manifestPath, Image: "img", MaaSAPIRouteNameBase: "maas-api-route", ResyncInterval: time.Minute}
+	if _, err := r.Reconcile(t.Context(), mtcRequest(DefaultAITenantName)); !errors.Is(err, cacheErr) {
+		t.Fatalf("err = %v, want the cached read error", err)
+	}
+}
+
+// TestReconcilePluginsMigrationGateReturnsReadErrors keeps a failed live read
+// of the plugins ConfigMap apart from a refusal: it is returned for retry, not
+// treated as a wait for an event that may never come.
+func TestReconcilePluginsMigrationGateReturnsReadErrors(t *testing.T) {
+	requireManifests(t)
+	scheme := mtcSchemeForTests()
+	mtc := withMTCFinalizer(withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusSteady))
+	aitenant := newAITenantOwner(DefaultAITenantName, "ai-tenants", AITenantPhaseActive, "my-gateway", DefaultAITenantName, DefaultAITenantName)
+	rec := &recorder{}
+	funcs := rec.funcs()
+	readErr := errors.New("etcdserver: request timed out")
+	// Only the gate reads the plugins ConfigMap as a typed object; the
+	// ownership checks before it read it as unstructured.
+	funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*corev1.ConfigMap); ok && key.Name == PayloadProcessingPluginsConfigMapForTenant("") {
+			return readErr
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, newGateway("my-gateway", DefaultAITenantName)).WithInterceptorFuncs(funcs).Build()
+
+	r := &Reconciler{Client: fakeClient, APIReader: fakeClient, ManifestPath: manifestPath, Image: "img", MaaSAPIRouteNameBase: "maas-api-route", ResyncInterval: time.Minute}
+	_, err := r.Reconcile(t.Context(), mtcRequest(DefaultAITenantName))
+	if !errors.Is(err, readErr) {
+		t.Fatalf("err = %v, want the plugins ConfigMap read error", err)
+	}
+	names, _, _ := rec.snapshot()
+	if len(names) != 0 {
+		t.Fatalf("expected no praxis apply after a failed gate read, got %v", names)
+	}
+}
+
+// TestReconcileStaleClaimRereadIsWokenBySteadyEvent covers a reconcile that
+// re-reads its own earlier steady claim: the first MaasTenantConfig Get comes
+// from a cache that still shows cleanup-complete, and by the claim's re-read
+// the cache shows steady. The pass waits without applying, so the update that
+// moved the cache from cleanup-complete to steady must reach the queue.
+func TestReconcileStaleClaimRereadIsWokenBySteadyEvent(t *testing.T) {
+	scheme := mtcSchemeForTests()
+	mtc := withMTCFinalizer(withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusSteady))
+	aitenant := newAITenantOwner("redteam", "ai-tenants", AITenantPhaseActive, "my-gateway", "tenant-ns", "tenant-ns")
+	rec := &recorder{}
+	funcs := rec.funcs()
+	mtcGets := 0
+	funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if err := c.Get(ctx, key, obj, opts...); err != nil {
+			return err
+		}
+		if u, ok := obj.(*unstructured.Unstructured); ok && u.GetKind() == MaasTenantConfigGVK.Kind {
+			mtcGets++
+			if mtcGets == 1 {
+				withMarker(u, PayloadProcessingStatusCleanupComplete)
+			}
+		}
+		return nil
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, newGateway("my-gateway", "tenant-ns")).WithInterceptorFuncs(funcs).Build()
+
+	r := &Reconciler{Client: fakeClient, APIReader: fakeClient, ManifestPath: manifestPath, Image: "img", ResyncInterval: time.Minute}
+	res, err := r.Reconcile(t.Context(), mtcRequest("tenant-ns"))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	names, _, _ := rec.snapshot()
+	if mtcGets < 2 || len(names) != 0 || res.RequeueAfter != 0 {
+		t.Fatalf("mtcGets=%d applied=%v RequeueAfter=%v, want a stale first read, no apply and no requeue", mtcGets, names, res.RequeueAfter)
+	}
+
+	cached := withMTCFinalizer(withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusCleanupComplete))
+	current := withMarker(cached.DeepCopy(), PayloadProcessingStatusSteady)
+	if !tenantEventPredicates()["maastenantconfig"].Update(updateFor(cached, current)) {
+		t.Fatal("the cleanup-complete to steady update was dropped; the waiting tenant would never reconcile again")
+	}
+}
+
 // TestReconcileProceedsWhenMigrationMarkerClear asserts the brand-new-tenant
 // bootstrap case: maas-controller seeds every new MaasTenantConfig with
 // PayloadProcessingStatusCleanupComplete at creation time, so the
-// initial transition-in is never blocked. Claiming then writes steady.
+// initial transition-in is never blocked. Claiming writes steady and ends the
+// pass; the next pass, which the steady update starts, applies.
 func TestReconcileProceedsWhenMigrationMarkerClear(t *testing.T) {
 	requireManifests(t)
 	scheme := mtcSchemeForTests()
@@ -1033,23 +1286,109 @@ func TestReconcileProceedsWhenMigrationMarkerClear(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, newGateway("my-gateway", DefaultAITenantName)).WithInterceptorFuncs(rec.funcs()).Build()
 
 	r := &Reconciler{Client: fakeClient, APIReader: fakeClient, ManifestPath: manifestPath, Image: "img", MaaSAPIRouteNameBase: "maas-api-route", ResyncInterval: time.Minute}
-	res, err := r.Reconcile(context.Background(), mtcRequest(DefaultAITenantName))
+	res, err := r.Reconcile(t.Context(), mtcRequest(DefaultAITenantName))
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if res.RequeueAfter != time.Minute {
-		t.Fatalf("RequeueAfter = %v, want ResyncInterval", res.RequeueAfter)
-	}
 	names, _, _ := rec.snapshot()
-	assertContains(t, names, "payload-processing")
-
+	if res.RequeueAfter != 0 || len(names) != 0 {
+		t.Fatalf("claim pass: RequeueAfter=%v applied=%v, want neither", res.RequeueAfter, names)
+	}
 	var got unstructured.Unstructured
 	got.SetGroupVersionKind(MaasTenantConfigGVK)
-	if err := fakeClient.Get(context.Background(), client.ObjectKey{Namespace: DefaultAITenantName, Name: MaasTenantConfigInstanceName}, &got); err != nil {
+	if err := fakeClient.Get(t.Context(), client.ObjectKey{Namespace: DefaultAITenantName, Name: MaasTenantConfigInstanceName}, &got); err != nil {
 		t.Fatalf("Get: %v", err)
 	}
 	if PayloadProcessingStatus(&got) != PayloadProcessingStatusSteady {
 		t.Fatalf("status = %q, want %q after claim", PayloadProcessingStatus(&got), PayloadProcessingStatusSteady)
+	}
+
+	res, err = r.Reconcile(t.Context(), mtcRequest(DefaultAITenantName))
+	if err != nil {
+		t.Fatalf("Reconcile after claim: %v", err)
+	}
+	if res.RequeueAfter != time.Minute {
+		t.Fatalf("RequeueAfter = %v, want ResyncInterval", res.RequeueAfter)
+	}
+	names, _, _ = rec.snapshot()
+	assertContains(t, names, "payload-processing")
+}
+
+// TestReconcileClaimDoesNotApplyRevokedForce covers an operator revoking
+// AnnotationForcePayloadProcessingMigration while the handoff is claimed: the
+// first claim write conflicts with the revocation and the retry wins. Nothing
+// read before the claim may drive an apply, so the leftover IPP plugins
+// ConfigMap the force would have overwritten stays untouched.
+func TestReconcileClaimDoesNotApplyRevokedForce(t *testing.T) {
+	requireManifests(t)
+	scheme := mtcSchemeForTests()
+	mtc := withMTCFinalizer(withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusCleanupComplete))
+	annotations := mtc.GetAnnotations()
+	annotations[AnnotationForcePayloadProcessingMigration] = "true"
+	mtc.SetAnnotations(annotations)
+	aitenant := newAITenantOwner(DefaultAITenantName, "ai-tenants", AITenantPhaseActive, "my-gateway", DefaultAITenantName, DefaultAITenantName)
+	leftover := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        PayloadProcessingPluginsConfigMapForTenant(""),
+			Namespace:   DefaultAITenantName,
+			Annotations: map[string]string{AnnotationManaged: "false"},
+		},
+		Data: map[string]string{ippProcessingConfigKey: "kind: PayloadProcessorConfig\n"},
+	}
+	rec := &recorder{}
+	funcs := rec.funcs()
+	revoked := false
+	funcs.Update = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		if obj.GetObjectKind().GroupVersionKind().Kind == MaasTenantConfigGVK.Kind && !revoked {
+			revoked = true
+			stored := NewMaasTenantConfig()
+			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), stored); err != nil {
+				return err
+			}
+			storedAnnotations := stored.GetAnnotations()
+			delete(storedAnnotations, AnnotationForcePayloadProcessingMigration)
+			stored.SetAnnotations(storedAnnotations)
+			if err := c.Update(ctx, stored); err != nil {
+				return err
+			}
+			return apierrors.NewConflict(schema.GroupResource{Group: MaasTenantConfigGVK.Group, Resource: "maastenantconfigs"},
+				obj.GetName(), errors.New("the object has been modified"))
+		}
+		return c.Update(ctx, obj, opts...)
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, leftover, newGateway("my-gateway", DefaultAITenantName)).WithInterceptorFuncs(funcs).Build()
+
+	eventRecorder := events.NewFakeRecorder(10)
+	r := &Reconciler{Client: fakeClient, APIReader: fakeClient, ManifestPath: manifestPath, Image: "img", MaaSAPIRouteNameBase: "maas-api-route", ResyncInterval: time.Minute, Recorder: eventRecorder}
+
+	// The claim pass: the retried claim wins, and the pass ends without applying.
+	if _, err := r.Reconcile(t.Context(), mtcRequest(DefaultAITenantName)); err != nil {
+		t.Fatalf("claim pass: Reconcile: %v", err)
+	}
+	if names, _, _ := rec.snapshot(); len(names) != 0 {
+		t.Fatalf("claim pass applied %v", names)
+	}
+	stored := NewMaasTenantConfig()
+	if err := fakeClient.Get(t.Context(), client.ObjectKeyFromObject(mtc), stored); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if PayloadProcessingStatus(stored) != PayloadProcessingStatusSteady || forcePayloadProcessingMigration(stored) {
+		t.Fatalf("status = %q, force = %v; want steady with the force annotation revoked",
+			PayloadProcessingStatus(stored), forcePayloadProcessingMigration(stored))
+	}
+
+	// The next pass reads the revocation, and the gate refuses the leftover.
+	if _, err := r.Reconcile(t.Context(), mtcRequest(DefaultAITenantName)); err != nil {
+		t.Fatalf("apply pass: Reconcile: %v", err)
+	}
+	if names, _, _ := rec.snapshot(); len(names) != 0 {
+		t.Fatalf("apply pass applied %v with the force annotation revoked", names)
+	}
+	if len(eventRecorder.Events) != 1 {
+		t.Fatalf("events = %d, want the gate's refusal", len(eventRecorder.Events))
+	}
+	if event := <-eventRecorder.Events; !strings.Contains(event, reasonPluginsMigrationRefused) {
+		t.Fatalf("event = %q, want %s", event, reasonPluginsMigrationRefused)
 	}
 }
 
@@ -1085,7 +1424,7 @@ func TestReconcileSkipsMigrationMarkerCheckWhenBundleAlreadyExists(t *testing.T)
 func TestReconcileAppliesAndRequeuesResyncIntervalForNonDefaultTenant(t *testing.T) {
 	requireManifests(t)
 	scheme := mtcSchemeForTests()
-	mtc := withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusCleanupComplete)
+	mtc := withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusSteady)
 	aitenant := newAITenantOwner("redteam", "ai-tenants", AITenantPhaseActive, "my-gateway", "tenant-ns", "tenant-ns")
 	rec := &recorder{}
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, newGateway("my-gateway", "tenant-ns")).WithInterceptorFuncs(rec.funcs()).Build()
@@ -1124,7 +1463,7 @@ func TestReconcileAppliesAndRequeuesResyncIntervalForNonDefaultTenant(t *testing
 func TestReconcileAppliesUnsuffixedNamesForDefaultTenant(t *testing.T) {
 	requireManifests(t)
 	scheme := mtcSchemeForTests()
-	mtc := withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusCleanupComplete)
+	mtc := withMarker(newMTC(DefaultAITenantName, "", PayloadProcessingBackendPraxis, DefaultAITenantName, "ai-tenants"), PayloadProcessingStatusSteady)
 	aitenant := newAITenantOwner(DefaultAITenantName, "ai-tenants", AITenantPhaseActive, "my-gateway", "openshift-ingress", DefaultAITenantName)
 	rec := &recorder{}
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mtc, aitenant, newGateway("my-gateway", "openshift-ingress")).WithInterceptorFuncs(rec.funcs()).Build()
@@ -1153,7 +1492,7 @@ func TestReconcileAppliesUnsuffixedNamesForDefaultTenant(t *testing.T) {
 func TestReconcileAppliesHPAsWhenAutoscalingConfigured(t *testing.T) {
 	requireManifests(t)
 	scheme := mtcSchemeForTests()
-	mtc := withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusCleanupComplete)
+	mtc := withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusSteady)
 	mtc.Object["spec"] = map[string]any{
 		"payloadProcessing": map[string]any{
 			"replicas":    int64(2),
@@ -1189,7 +1528,7 @@ func TestReconcileAppliesHPAsWhenAutoscalingConfigured(t *testing.T) {
 func TestReconcileDeletesOrphanedHPAsWhenAutoscalingRemoved(t *testing.T) {
 	requireManifests(t)
 	scheme := mtcSchemeForTests()
-	mtc := withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusCleanupComplete)
+	mtc := withMarker(newMTC("tenant-ns", "redteam", PayloadProcessingBackendPraxis, "redteam", "ai-tenants"), PayloadProcessingStatusSteady)
 	aitenant := newAITenantOwner("redteam", "ai-tenants", AITenantPhaseActive, "my-gateway", "openshift-ingress", "tenant-ns")
 	orphan := &unstructured.Unstructured{}
 	orphan.SetGroupVersionKind(gvkHPA)
@@ -1625,4 +1964,139 @@ func TestEnqueueMaasTenantConfigForAITenant(t *testing.T) {
 			t.Fatalf("len(reqs) = %d, want 0", len(reqs))
 		}
 	})
+}
+
+// providersForTenant requires exactly the providers whose routes the model
+// controller publishes: none for a ref that needs disabled API translation
+// (RHOAIENG-103276), for a model the resolver rejects (RHOAIENG-103278) or for
+// a provider whose name cannot be rendered (RHOAIENG-103284). Otherwise
+// routingOverlayReady would wait for a provider the overlay never contains.
+func TestRequiredProvidersAgreeWithPublishedOverlay(t *testing.T) {
+	const namespace = "tenant-ns"
+	long := strings.Repeat("p", resolver.MaxLocalProviderNameLength+1)
+	var providers []*v1alpha1.ExternalProvider
+	var models []*v1alpha1.ExternalModel
+	var objects []client.Object
+	for _, p := range [][2]string{{"plain", "openai"}, {"renamed", "openai"}, {"azure", "azure"}, {"anthropic", "anthropic"},
+		{"duplicated", "openai"}, {"openai.prod", "openai"}, {long, "openai"}} {
+		provider := &v1alpha1.ExternalProvider{ObjectMeta: metav1.ObjectMeta{Name: p[0], Namespace: namespace},
+			Spec:   v1alpha1.ExternalProviderSpec{Provider: p[1], Endpoint: "provider.example.com", Auth: v1alpha1.AuthConfig{Type: "apikey", SecretRef: v1alpha1.NameReference{Name: "key"}}},
+			Status: v1alpha1.ExternalProviderStatus{Phase: resolver.PhaseReady}}
+		if p[0] == "openai.prod" {
+			// ReconcileProvider reports a name no namespace can use Failed.
+			provider.Status.Phase = "Failed"
+		}
+		providers, objects = append(providers, provider), append(objects, provider)
+	}
+	ref := func(provider, target, apiFormat string) v1alpha1.ExternalProviderRef {
+		return v1alpha1.ExternalProviderRef{Ref: v1alpha1.ExternalProviderReference{Name: provider}, TargetModel: target, APIFormat: apiFormat, Path: "/v1/chat/completions"}
+	}
+	for name, refs := range map[string][]v1alpha1.ExternalProviderRef{
+		"plain": {ref("plain", "plain", "openai-chat")}, "renamed": {ref("renamed", "gpt-4o", "openai-chat")},
+		"azure": {ref("azure", "azure", "openai-chat")}, "claude": {ref("anthropic", "claude", "messages")},
+		"bad":    {ref("duplicated", "bad", "openai-chat"), ref("duplicated", "bad", "openai-chat")},
+		"dotted": {ref("openai.prod", "dotted", "openai-chat")}, "long": {ref(long, "long", "openai-chat")},
+	} {
+		model := &v1alpha1.ExternalModel{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}, Spec: v1alpha1.ExternalModelSpec{ExternalProviderRefs: refs}}
+		models, objects = append(models, model), append(objects, model)
+	}
+	r := &Reconciler{Client: fake.NewClientBuilder().WithScheme(mtcSchemeForTests()).WithObjects(objects...).Build()}
+	for translation, want := range map[bool][]string{false: {"plain"}, true: {"anthropic", "azure", "plain", "renamed"}} {
+		set, _ := resolver.ResolveWithAPITranslation(models, providers, translation)
+		published := map[string]bool{}
+		for _, route := range set.Routes() {
+			published[route.Provider] = true
+		}
+		_, required, err := r.providersForTenant(context.Background(), namespace, "gateway", "gateway-system", translation)
+		if got := slices.Sorted(maps.Keys(required)); err != nil || !slices.Equal(got, want) || !maps.Equal(required, published) {
+			t.Fatalf("translation=%t: required providers = %v (%v), published %v, want %v", translation, got, err, published, want)
+		}
+	}
+}
+
+// A model rejected for its references to a provider of another namespace,
+// which only the model controller resolves, has its local provider required
+// only until it reports InvalidProviderRef for its current generation, at the
+// tenant's Gateway when it names it (RHOAIENG-103278). Otherwise the tenant
+// would wait for an overlay that never contains that provider.
+func TestRequiredProvidersSkipModelRejectedForForeignProvider(t *testing.T) {
+	const namespace = "tenant-ns"
+	gateway := v1alpha1.NamespacedObjectReference{Name: "gateway", Namespace: "gateway-system"}
+	local := &v1alpha1.ExternalProvider{ObjectMeta: metav1.ObjectMeta{Name: "local", Namespace: namespace},
+		Spec:   v1alpha1.ExternalProviderSpec{Provider: "openai", Endpoint: "provider.example.com", Auth: v1alpha1.AuthConfig{Type: "apikey", SecretRef: v1alpha1.NameReference{Name: "key"}}},
+		Status: v1alpha1.ExternalProviderStatus{Phase: resolver.PhaseReady}}
+	ref := func(provider, providerNamespace string) v1alpha1.ExternalProviderRef {
+		return v1alpha1.ExternalProviderRef{Ref: v1alpha1.ExternalProviderReference{Name: provider, Namespace: providerNamespace},
+			TargetModel: "chat", APIFormat: "openai-chat", Path: "/v1/chat/completions"}
+	}
+	ready := func(reason string) []metav1.Condition {
+		return []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: reason, Message: "reported", LastTransitionTime: metav1.Now()}}
+	}
+	for _, tc := range []struct {
+		name     string
+		status   v1alpha1.ExternalModelStatus
+		gateways []v1alpha1.NamespacedObjectReference
+		want     []string
+	}{
+		{name: "rejected at the current generation", status: v1alpha1.ExternalModelStatus{ObservedGeneration: 2, Conditions: ready("InvalidProviderRef")}},
+		{name: "rejected at an earlier generation", status: v1alpha1.ExternalModelStatus{ObservedGeneration: 1, Conditions: ready("InvalidProviderRef")}, want: []string{"local"}},
+		{name: "not Ready for another reason", status: v1alpha1.ExternalModelStatus{ObservedGeneration: 2, Conditions: ready("ProviderNotReady")}, want: []string{"local"}},
+		{name: "rejected at the tenant's Gateway", gateways: []v1alpha1.NamespacedObjectReference{{Name: "other", Namespace: "other-system"}, gateway},
+			status: v1alpha1.ExternalModelStatus{ObservedGeneration: 2, Conditions: ready("TenantNotSteady"), Gateways: []v1alpha1.ExternalModelGatewayStatus{
+				{NamespacedObjectReference: gateway, Conditions: ready("InvalidProviderRef")}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := &v1alpha1.ExternalModel{ObjectMeta: metav1.ObjectMeta{Name: "chat", Namespace: namespace, Generation: 2},
+				Spec: v1alpha1.ExternalModelSpec{GatewayRefs: tc.gateways,
+					ExternalProviderRefs: []v1alpha1.ExternalProviderRef{ref("local", ""), ref("shared", "providers"), ref("shared", "providers")}},
+				Status: tc.status}
+			r := &Reconciler{Client: fake.NewClientBuilder().WithScheme(mtcSchemeForTests()).WithObjects(local, model).Build()}
+			_, required, err := r.providersForTenant(context.Background(), namespace, gateway.Name, gateway.Namespace, false)
+			if got := slices.Sorted(maps.Keys(required)); err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("required providers = %v (%v), want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// When the model controller rejected every model of the tenant, it withdraws
+// the overlay, so the tenant must not wait for one (RHOAIENG-103278).
+func TestLoneRejectedModelDoesNotWaitForOverlay(t *testing.T) {
+	const namespace = "tenant-ns"
+	local := &v1alpha1.ExternalProvider{ObjectMeta: metav1.ObjectMeta{Name: "local", Namespace: namespace},
+		Spec:   v1alpha1.ExternalProviderSpec{Provider: "openai", Endpoint: "provider.example.com", Auth: v1alpha1.AuthConfig{Type: "apikey", SecretRef: v1alpha1.NameReference{Name: "key"}}},
+		Status: v1alpha1.ExternalProviderStatus{Phase: resolver.PhaseReady}}
+	ref := func(provider, providerNamespace string) v1alpha1.ExternalProviderRef {
+		return v1alpha1.ExternalProviderRef{Ref: v1alpha1.ExternalProviderReference{Name: provider, Namespace: providerNamespace},
+			TargetModel: "chat", APIFormat: "openai-chat", Path: "/v1/chat/completions"}
+	}
+	rejected := v1alpha1.ExternalModelStatus{ObservedGeneration: 1, Conditions: []metav1.Condition{{
+		Type: "Ready", Status: metav1.ConditionFalse, Reason: "InvalidProviderRef", Message: "reported", LastTransitionTime: metav1.Now()}}}
+	model := func(name string, status v1alpha1.ExternalModelStatus, refs ...v1alpha1.ExternalProviderRef) client.Object {
+		return &v1alpha1.ExternalModel{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Generation: 1},
+			Spec: v1alpha1.ExternalModelSpec{ExternalProviderRefs: refs}, Status: status}
+	}
+	shared := ref("shared", "providers")
+	for _, tc := range []struct {
+		name   string
+		models []client.Object
+		wait   bool
+	}{
+		{name: "rejected with a local provider", models: []client.Object{model("chat", rejected, ref("local", ""), shared, shared)}},
+		{name: "rejected on another namespace's provider alone", models: []client.Object{model("chat", rejected, shared, shared)}},
+		{name: "rejection not reported yet", models: []client.Object{model("chat", v1alpha1.ExternalModelStatus{}, ref("local", ""), shared, shared)}, wait: true},
+		{name: "another model on another namespace's provider", wait: true, models: []client.Object{
+			model("chat", rejected, ref("local", ""), shared, shared), model("other", v1alpha1.ExternalModelStatus{}, shared)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Reconciler{Client: fake.NewClientBuilder().WithScheme(mtcSchemeForTests()).WithObjects(append(tc.models, local)...).Build()}
+			candidates, serving, overlayReady, reason, err := r.resolvePraxisRuntimeCandidates(context.Background(), namespace, "gateway", "gateway-system", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if overlayReady == tc.wait || (!tc.wait && (serving || len(candidates) != 0)) {
+				t.Fatalf("serving=%t overlayReady=%t reason=%q candidates=%d, want wait=%t", serving, overlayReady, reason, len(candidates), tc.wait)
+			}
+		})
+	}
 }

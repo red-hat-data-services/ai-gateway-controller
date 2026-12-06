@@ -29,6 +29,7 @@ import (
 
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -76,6 +77,7 @@ func main() {
 		skipNetworkPolicy    bool
 		authProxyImage       string
 		portalManifestPath   string
+		portalOpenShiftPath  string
 		authorinoNamespace   string
 		dashboardNamespace   string
 	)
@@ -114,7 +116,9 @@ func main() {
 	flag.StringVar(&authProxyImage, "kube-auth-proxy-image", resolveKubeAuthProxyImage(),
 		"Container image for the consumer portal OIDC auth proxy (kube-auth-proxy).")
 	flag.StringVar(&portalManifestPath, "consumer-portal-manifest-path", "/config/manifests/consumer-portal/base",
-		"Path to the kustomize entrypoint for the consumer portal auth proxy resources.")
+		"Path to the kustomize entrypoint for the consumer portal auth proxy resources (OIDC sign-in).")
+	flag.StringVar(&portalOpenShiftPath, "consumer-portal-openshift-manifest-path", "/config/manifests/consumer-portal/openshift",
+		"Path to the kustomize entrypoint for the consumer portal auth proxy in OpenShift sign-in mode.")
 	flag.StringVar(&authorinoNamespace, "authorino-namespace", consumerportal.DefaultAuthorinoNamespace,
 		"Namespace of the Authorino pods allowed to reach the consumer portal auth proxy.")
 	flag.StringVar(&dashboardNamespace, "consumer-portal-dashboard-namespace", "",
@@ -166,6 +170,7 @@ func main() {
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 clientgoscheme.Scheme,
 		Client:                 client.Options{Cache: &client.CacheOptions{Unstructured: true}},
+		Cache:                  cache.Options{ByObject: consumerportal.CacheByObject()},
 		Metrics:                buildMetricsServerOptions(metricsAddr, metricsSecure),
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
@@ -214,14 +219,15 @@ func main() {
 	}
 
 	portalReconciler := &consumerportal.Reconciler{
-		Client:             mgr.GetClient(),
-		APIReader:          mgr.GetAPIReader(),
-		ManifestPath:       portalManifestPath,
-		Image:              authProxyImage,
-		AuthorinoNamespace: authorinoNamespace,
-		DashboardNamespace: dashboardNamespace,
-		ResyncInterval:     resyncInterval,
-		Log:                ctrl.Log.WithName("consumer-portal"),
+		Client:                mgr.GetClient(),
+		APIReader:             mgr.GetAPIReader(),
+		ManifestPath:          portalManifestPath,
+		OpenShiftManifestPath: portalOpenShiftPath,
+		Image:                 authProxyImage,
+		AuthorinoNamespace:    authorinoNamespace,
+		DashboardNamespace:    dashboardNamespace,
+		ResyncInterval:        resyncInterval,
+		Log:                   ctrl.Log.WithName("consumer-portal"),
 	}
 	if err := portalReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to set up consumer portal reconciler")
