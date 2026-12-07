@@ -721,7 +721,11 @@ API and maas-api with the user's token, as on the RHOAI dashboard Gateway),
 the service account token mount (the provider trusts the service account CA to
 reach the API server, so no `--provider-ca-file` is passed), and the session
 AuthPolicy. There, bearer tokens are checked with a Kubernetes TokenReview
-instead of JWT validation, the OIDC client binding (`iss`/`azp`) is replaced by
+without an explicit audience (the API server then applies its own default
+audiences, which is what the OAuth server and `oc create token` mint for; a
+hardcoded audience would only match self-managed clusters and 401 every
+bearer token on hosted control planes such as ROSA HCP) instead of JWT
+validation, the OIDC client binding (`iss`/`azp`) is replaced by
 an OAuth-token check, and `x-maas-identity` carries `"source": "openshift"`
 with the username and groups. The portal is for people: a bearer token is
 accepted only when the TokenReview reports OpenShift OAuth scopes

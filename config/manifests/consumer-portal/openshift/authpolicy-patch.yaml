@@ -14,9 +14,13 @@
   path: /spec/rules/authentication/direct-token
   value:
     priority: 0
-    kubernetesTokenReview:
-      audiences:
-        - https://kubernetes.default.svc
+    # No audiences: the TokenReview then defaults to the API server's own
+    # audiences, the same ones `oc create token` and the OpenShift OAuth
+    # server mint for. A hardcoded audience (e.g. https://kubernetes.default.svc)
+    # only matches self-managed clusters: on hosted control planes (ROSA HCP /
+    # HyperShift) the API audience is the external API URL, so every bearer
+    # token would fail the TokenReview and the portal would 401 them all.
+    kubernetesTokenReview: {}
     credentials:
       authorizationHeader:
         prefix: Bearer

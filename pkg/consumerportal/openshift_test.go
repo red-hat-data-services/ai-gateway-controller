@@ -221,10 +221,16 @@ func TestRenderOpenShiftSessionAuthPolicy(t *testing.T) {
 	if _, ok := authentication["direct-jwt"]; ok {
 		t.Error("OpenShift mode must not validate the direct token as a JWT")
 	}
+	// No audiences: the TokenReview must default to the API server's own
+	// audiences. A hardcoded one (e.g. https://kubernetes.default.svc) only
+	// matches self-managed clusters; hosted control planes (ROSA HCP /
+	// HyperShift) use the external API URL as their audience, so a hardcoded
+	// value would 401 every bearer token there (CI run
+	// maas-group-test-oidc-tj24z).
 	audiences, found, _ := unstructured.NestedStringSlice(session.Object,
 		"spec", "rules", "authentication", "direct-token", "kubernetesTokenReview", "audiences")
-	if !found || !slices.Equal(audiences, []string{"https://kubernetes.default.svc"}) {
-		t.Errorf("direct-token TokenReview audiences = %v (found=%t)", audiences, found)
+	if found {
+		t.Errorf("direct-token TokenReview audiences = %v, want none (API server default)", audiences)
 	}
 	if _, ok := authentication["browser"]; !ok {
 		t.Error("browser session rule is missing")
