@@ -14,8 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package consumerportal reconciles the MaaS consumer portal OIDC auth proxy
-// (kube-auth-proxy) described in ODH-ADR-MS-0008. The proxy runs as a
+// Package consumerportal reconciles the MaaS consumer portal auth proxy
+// (kube-auth-proxy) described in ODH-ADR-MS-0008. Users sign in with the
+// tenant's OIDC provider, or with OpenShift OAuth when the tenant has no
+// spec.oidc and the cluster runs the OpenShift OAuth server. The proxy runs as a
 // standalone Deployment in the tenant's infrastructure namespace, independent
 // of the RHOAI Platform GatewayConfig. For the MVP only the default AITenant
 // serves the consumer portal.
@@ -25,24 +27,32 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"knative.dev/pkg/network"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/opendatahub-io/ai-gateway-controller/pkg/constants"
@@ -76,6 +86,7 @@ const (
 	routeKindService = "Service"
 	routeAdmitted    = "Admitted"
 	conditionTrue    = "True"
+	conditionFalse   = "False"
 )
 
 var (
@@ -88,8 +99,9 @@ var (
 	gvkDestinationRule    = schema.GroupVersionKind{Group: "networking.istio.io", Version: "v1", Kind: "DestinationRule"}
 	gvkEnvoyFilter        = schema.GroupVersionKind{Group: "networking.istio.io", Version: "v1alpha3", Kind: "EnvoyFilter"}
 	gvkDSCI               = schema.GroupVersionKind{Group: "dscinitialization.opendatahub.io", Version: "v2", Kind: "DSCInitialization"}
+	gvkDeployment         = schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"}
 	authProxyObjects      = []schema.GroupVersionKind{
-		{Group: "apps", Version: "v1", Kind: "Deployment"},
+		gvkDeployment,
 		{Version: "v1", Kind: "Service"},
 		{Version: "v1", Kind: "ServiceAccount"},
 		{Group: "networking.k8s.io", Version: "v1", Kind: "NetworkPolicy"},
@@ -108,9 +120,13 @@ type Reconciler struct {
 	Client    client.Client
 	APIReader client.Reader
 	Log       logr.Logger
-	// ManifestPath is the kustomize entrypoint for the auth proxy resources,
-	// e.g. /config/manifests/consumer-portal/base.
+	// ManifestPath is the kustomize entrypoint for the OIDC-mode auth proxy
+	// resources, e.g. /config/manifests/consumer-portal/base.
 	ManifestPath string
+	// OpenShiftManifestPath is the kustomize entrypoint for the OpenShift
+	// sign-in mode, e.g. /config/manifests/consumer-portal/openshift. Empty
+	// means the "openshift" directory next to ManifestPath.
+	OpenShiftManifestPath string
 	// Image is the kube-auth-proxy container image.
 	Image string
 	// AuthorinoNamespace is allowed through the auth proxy NetworkPolicy.
@@ -123,6 +139,23 @@ type Reconciler struct {
 	ResyncInterval time.Duration
 }
 
+// CacheByObject scopes the manager's informer caches for the auth proxy
+// watches to the proxy's own objects. Without it the Deployment watch caches
+// every Deployment in the cluster (full objects) and the pod watch caches the
+// metadata of every pod, while the predicates only filter events, not the
+// cache. Cache entries are keyed by GVK, so the same selector covers the
+// typed, unstructured and metadata-only informers for each kind. Nothing in
+// this controller reads Deployments or Pods through the cached client (every
+// read goes through the APIReader), so the scoping hides nothing a reader
+// needs. Managed fields are stripped as well: no watch handler reads them.
+func CacheByObject() map[client.Object]cache.ByObject {
+	selector := labels.SelectorFromSet(labels.Set{"app.kubernetes.io/name": AuthProxyName})
+	return map[client.Object]cache.ByObject{
+		&appsv1.Deployment{}: {Label: selector, Transform: cache.TransformStripManagedFields()},
+		&corev1.Pod{}:        {Label: selector, Transform: cache.TransformStripManagedFields()},
+	}
+}
+
 // SetupWithManager watches MaasTenantConfig (primary) and the default
 // AITenant, which carries the OIDC settings and the Gateway reference.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
@@ -130,6 +163,12 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	dsci.SetGroupVersionKind(gvkDSCI)
 	httpRoute := &unstructured.Unstructured{}
 	httpRoute.SetGroupVersionKind(gvkHTTPRoute)
+	deployment := &unstructured.Unstructured{}
+	deployment.SetGroupVersionKind(gvkDeployment)
+	// Built before the builder variable below shadows the builder package.
+	clusterAuthenticationOnly := builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return obj.GetName() == clusterAuthenticationName
+	}))
 	builder := ctrl.NewControllerManagedBy(mgr).
 		Named("consumer-portal").
 		For(tenant.NewMaasTenantConfig()).
@@ -142,7 +181,22 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// event, not something to poll for.
 		WatchesMetadata(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigForPortalService)).
 		// Portal route status (Accepted/ResolvedRefs) drives readiness.
-		Watches(httpRoute, handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigForPortalRoute))
+		Watches(httpRoute, handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigForPortalRoute)).
+		// Auth proxy health (crash loops, rollout failures, recovery) drives
+		// the ConsumerPortalProxyReady condition on the AITenant. The name predicate
+		// keeps every other Deployment in the cluster out of the mapper.
+		Watches(deployment, handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigForProxyDeployment),
+			builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+				return obj.GetName() == AuthProxyName
+			}))).
+		// A stalled rollout goes quiet at the Deployment level (its status
+		// stops changing while the new pod keeps crash-looping), so the pods
+		// are watched directly for restart and back-off transitions. Metadata
+		// only keeps it cheap; the label predicate keeps it quiet.
+		WatchesMetadata(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigForProxyPod),
+			builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+				return obj.GetLabels()["app.kubernetes.io/name"] == AuthProxyName
+			})))
 	// The DSCI watch only works when its CRD is installed: without it the
 	// informer cannot sync and manager startup fails. Clusters without a DSCI
 	// keep the default dashboard namespace (the reconciler's APIReader read
@@ -152,6 +206,17 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		builder = builder.Watches(dsci, handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigForDSCI))
 	} else {
 		r.Log.Info("DSCInitialization is not installed; skipping its watch and keeping the default dashboard namespace")
+	}
+	// The cluster authentication type decides whether a tenant without OIDC
+	// can fall back to OpenShift sign-in. Same CRD-presence guard as the DSCI:
+	// plain Kubernetes has no such resource and no OpenShift sign-in.
+	if _, err := mgr.GetRESTMapper().RESTMapping(gvkClusterAuthentication.GroupKind(), gvkClusterAuthentication.Version); err == nil {
+		clusterAuthentication := &metav1.PartialObjectMetadata{}
+		clusterAuthentication.SetGroupVersionKind(gvkClusterAuthentication)
+		builder = builder.WatchesMetadata(clusterAuthentication,
+			handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigForClusterAuthentication), clusterAuthenticationOnly)
+	} else {
+		r.Log.Info("OpenShift Authentication config is not installed; OpenShift sign-in for the consumer portal is unavailable")
 	}
 	return builder.Complete(r)
 }
@@ -191,6 +256,7 @@ func (r *Reconciler) maasTenantConfigForSecret(ctx context.Context, obj client.O
 		}
 		name, _, refOK := ClientSecretRef(aitenant)
 		if obj.GetName() == CredentialsSecretName || obj.GetName() == RedisSecretName ||
+			obj.GetName() == OAuthCredentialsSecretName ||
 			(refOK && obj.GetNamespace() == namespace && obj.GetName() == name) {
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{
 				Namespace: namespace,
@@ -207,22 +273,7 @@ func (r *Reconciler) maasTenantConfigForCABundle(ctx context.Context, obj client
 	if obj.GetName() != TrustedCABundleConfigMap {
 		return nil
 	}
-	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(tenant.MaasTenantConfigGVK.GroupVersion().WithKind(tenant.MaasTenantConfigGVK.Kind + "List"))
-	if err := r.Client.List(ctx, list); err != nil {
-		return nil
-	}
-	requests := []reconcile.Request{}
-	for i := range list.Items {
-		mtc := &list.Items[i]
-		if InfraNamespace(mtc) == obj.GetNamespace() {
-			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
-				Namespace: mtc.GetNamespace(),
-				Name:      mtc.GetName(),
-			}})
-		}
-	}
-	return requests
+	return r.maasTenantConfigsForInfraNamespace(ctx, obj.GetNamespace())
 }
 
 // maasTenantConfigForPortalService maps the dashboard's maas-portal Service
@@ -243,6 +294,13 @@ func (r *Reconciler) maasTenantConfigForDSCI(ctx context.Context, _ client.Objec
 	return r.allMaasTenantConfigs(ctx)
 }
 
+// maasTenantConfigForClusterAuthentication maps cluster authentication type
+// changes to every MaasTenantConfig: whether a tenant without OIDC can fall
+// back to OpenShift sign-in depends on it.
+func (r *Reconciler) maasTenantConfigForClusterAuthentication(ctx context.Context, _ client.Object) []reconcile.Request {
+	return r.allMaasTenantConfigs(ctx)
+}
+
 // maasTenantConfigForPortalRoute maps the portal HTTPRoutes' status changes
 // (Accepted/ResolvedRefs) to the MaasTenantConfigs in whose infrastructure
 // namespace the routes live.
@@ -250,22 +308,7 @@ func (r *Reconciler) maasTenantConfigForPortalRoute(ctx context.Context, obj cli
 	if obj.GetName() != PortalRouteName && obj.GetName() != OAuthRouteName {
 		return nil
 	}
-	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(tenant.MaasTenantConfigGVK.GroupVersion().WithKind(tenant.MaasTenantConfigGVK.Kind + "List"))
-	if err := r.Client.List(ctx, list); err != nil {
-		return nil
-	}
-	requests := []reconcile.Request{}
-	for i := range list.Items {
-		mtc := &list.Items[i]
-		if InfraNamespace(mtc) == obj.GetNamespace() {
-			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
-				Namespace: mtc.GetNamespace(),
-				Name:      mtc.GetName(),
-			}})
-		}
-	}
-	return requests
+	return r.maasTenantConfigsForInfraNamespace(ctx, obj.GetNamespace())
 }
 
 // redisConfig reads the optional customer-provided Redis Secret. A missing
@@ -314,51 +357,67 @@ func (r *Reconciler) allMaasTenantConfigs(ctx context.Context) []reconcile.Reque
 }
 
 // Reconcile applies the auth proxy when the default AITenant is ready, has a
-// Gateway, enables the consumer portal, and configures OIDC. Otherwise it
-// removes any proxy it previously created.
+// Gateway, enables the consumer portal, and has a sign-in mode (OIDC, or
+// OpenShift OAuth as the fallback). Otherwise it removes any proxy it
+// previously created.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.Log.WithValues("maastenantconfig", req.NamespacedName)
 
 	mtc := tenant.NewMaasTenantConfig()
 	if err := r.Client.Get(ctx, req.NamespacedName, mtc); err != nil {
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
+			// The MaasTenantConfig is gone, possibly after a teardown whose
+			// status cleanup failed: clear what it left on the AITenant, and
+			// keep retrying (error backoff) until that succeeds.
+			return ctrl.Result{}, r.clearOrphanedPortalStatus(ctx, req.Namespace)
 		}
 		return ctrl.Result{}, fmt.Errorf("get MaasTenantConfig %s: %w", req.NamespacedName, err)
 	}
 	infraNamespace := InfraNamespace(mtc)
 
 	if !mtc.GetDeletionTimestamp().IsZero() {
-		return ctrl.Result{}, r.disable(ctx, mtc, infraNamespace)
+		return ctrl.Result{}, r.disable(ctx, mtc, infraNamespace, nil)
 	}
 	if !IsDefaultTenant(mtc) {
-		return ctrl.Result{}, r.disable(ctx, mtc, infraNamespace)
+		return ctrl.Result{}, r.disable(ctx, mtc, infraNamespace, nil)
 	}
 
-	aitenant, err := r.resolveOwnedAITenant(ctx, mtc)
+	aitenant, state, err := r.classifyAITenant(ctx, mtc)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if aitenant == nil || !tenant.DeployReady(aitenant) {
-		log.Info("default AITenant is not ready yet; will retry")
-		return ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
+	if state != tenantReady {
+		return r.handleTenantNotReady(ctx, log, mtc, infraNamespace, aitenant, state)
 	}
 	if !PortalEnabled(aitenant) {
 		log.Info("consumer portal is disabled on the default AITenant; removing the auth proxy")
-		return ctrl.Result{}, r.disable(ctx, mtc, infraNamespace)
+		return ctrl.Result{}, r.disable(ctx, mtc, infraNamespace, aitenant)
 	}
+	// OIDC when the tenant configures an issuer; otherwise OpenShift sign-in
+	// when the cluster runs the OpenShift OAuth server.
+	auth, err := r.clusterAuthentication(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	mode, ok := portalMode(aitenant, auth)
+	if !ok {
+		message := clusterAuthUnsupportedMessage(auth)
+		log.Info("no consumer portal sign-in mode is available; removing the auth proxy", "detail", message)
+		if err := r.disableWithReason(ctx, mtc, infraNamespace, aitenant, ReasonClusterAuthUnsupported, message); err != nil {
+			return ctrl.Result{}, err
+		}
+		// The Authentication watch covers a cluster auth change, but only
+		// when its CRD existed at startup; a slow resync covers the rest.
+		return ctrl.Result{RequeueAfter: r.ResyncInterval}, nil
+	}
+	log = log.WithValues("signInMode", mode)
 	issuerURL := OIDCIssuerURL(aitenant)
-	if issuerURL == "" {
-		// OpenShift OAuth mode is not implemented yet; only OIDC mode is.
-		log.Info("default AITenant has no OIDC issuer; OpenShift OAuth mode is not supported yet, removing the auth proxy")
-		return ctrl.Result{}, r.disable(ctx, mtc, infraNamespace)
-	}
 	// The direct-JWT path binds tokens to spec.oidc.clientId (azp); without
 	// it the client-bound rule would compare against an empty string and
 	// reject every token.
-	if OIDCClientID(aitenant) == "" {
+	if mode == ModeOIDC && OIDCClientID(aitenant) == "" {
 		log.Info("default AITenant has no OIDC clientId; will retry")
-		return ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
+		return r.waitForOIDCClient(ctx, log, mtc, aitenant, infraNamespace)
 	}
 	if infraNamespace == "" {
 		log.Info("MaasTenantConfig status.infraNamespace is not populated yet; will retry")
@@ -393,7 +452,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			if controllerutil.ContainsFinalizer(mtc, CleanupFinalizer) {
 				log.Info("consumer portal Service is gone; removing the portal",
 					"namespace", dashboardNamespace, "name", PortalServiceName)
-				return ctrl.Result{}, r.disable(ctx, mtc, infraNamespace)
+				return ctrl.Result{}, r.disable(ctx, mtc, infraNamespace, aitenant)
+			}
+			// The finalizer is already gone but the Service is still missing:
+			// a condition removal that failed before the finalizer was
+			// released would never be retried through disable, so retry it
+			// here — best-effort, never blocking the requeue.
+			if err := r.removeProxyCondition(ctx, aitenant); err != nil {
+				r.Log.Info("failed to remove the consumer portal condition",
+					"maastenantconfig", mtc.GetNamespace()+"/"+mtc.GetName(), "detail", err)
+			}
+			// Same retry for the advertised portal URL, so a removal that
+			// failed during teardown does not leave a dead link behind.
+			if err := r.removePortalStatus(ctx, aitenant); err != nil {
+				r.Log.Info("failed to remove the consumer portal status",
+					"maastenantconfig", mtc.GetNamespace()+"/"+mtc.GetName(), "detail", err)
 			}
 			log.Info("consumer portal Service does not exist yet; will retry",
 				"namespace", dashboardNamespace, "name", PortalServiceName)
@@ -408,12 +481,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	// The proxy cannot start without its client and cookie secrets, so wait
 	// for them instead of creating a pod that fails on a missing Secret.
-	credentialsHash, ready, err := r.reconcileCredentials(ctx, log, aitenant, infraNamespace)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if !ready {
-		return ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
+	credentialsHash, manifestPath, stop, err := r.reconcileModeCredentials(ctx, log, mtc, aitenant, mode, infraNamespace, hostname)
+	if stop != nil {
+		return *stop, err
 	}
 
 	// Server-side sessions are optional: the customer points the portal at
@@ -425,12 +495,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	caKeys, caBundleHash, err := r.providerCAKeys(ctx, infraNamespace)
-	if err != nil {
-		return ctrl.Result{}, err
+	// The OIDC issuer may sit behind a private CA from the trusted CA
+	// bundle. The OpenShift provider talks to the API server and trusts the
+	// service account CA instead; a --provider-ca-file would replace it.
+	var caKeys []string
+	var caBundleHash string
+	if mode == ModeOIDC {
+		if caKeys, caBundleHash, err = r.providerCAKeys(ctx, infraNamespace); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
-	rendered, err := render.Build(r.ManifestPath)
+	rendered, err := render.Build(manifestPath)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("render: %w", err)
 	}
@@ -451,8 +527,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		ProviderCAKeys:      caKeys,
 		CABundleHash:        caBundleHash,
 		CredentialsHash:     credentialsHash,
+		TenantName:          aitenant.GetName(),
 		RefreshInterval:     RefreshInterval(aitenant),
 		CookieExpire:        CookieExpire(aitenant),
+		TokenReviewAudience: auth.tokenReviewAudience(),
 	})
 	if err := render.Apply(ctx, r.Client, resources); err != nil {
 		return ctrl.Result{}, fmt.Errorf("apply: %w", err)
@@ -464,30 +542,176 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.pruneStaleGrants(ctx, mtc.GetNamespace(), dashboardNamespace); err != nil {
 		return ctrl.Result{}, err
 	}
+	return r.publishPortal(ctx, log, mtc, aitenant, infraNamespace, hostname, mode)
+}
 
-	ready, err = r.routesReady(ctx, infraNamespace)
-	if err != nil {
-		return ctrl.Result{}, err
+// publishPortal reports the portal's health on the AITenant and, once both
+// routes are ready, where it is served and how users sign in. A switch from
+// OpenShift sign-in to OIDC leaves the OAuthClient and its credentials behind;
+// they are removed only after the active mode is published, so a failing
+// cleanup can never keep the old mode advertised, and its error drives the
+// retry. The OIDC credentials Secret is never pruned the other way round: an
+// administrator may have provided it.
+func (r *Reconciler) publishPortal(ctx context.Context, log logr.Logger, mtc, aitenant *unstructured.Unstructured,
+	infraNamespace, hostname string, mode Mode) (ctrl.Result, error) {
+	ready, routesErr := r.routesReady(ctx, infraNamespace)
+
+	// Report the proxy's own health next to the issuer health the
+	// maas-controller reports (OIDCReady): a broken proxy crashes or fails to
+	// roll while the issuer itself is fine, and a healthy proxy behind routes
+	// the Gateway has not accepted yet still serves no one (RoutesNotReady).
+	// Reporting is not allowed to gate the portal itself: a failed
+	// assessment or status patch (a pod list error, a Forbidden or
+	// persistently conflicting AITenant patch) must not skip the route
+	// readiness check or its not-ready retry schedule. The previous condition
+	// stands until the next attempt publishes a fresh one. When the route
+	// check itself failed there is no route verdict, so nothing is reported
+	// and the previous condition stands.
+	if routesErr != nil {
+		return ctrl.Result{}, routesErr
+	}
+	reportErr := r.reconcileProxyCondition(ctx, aitenant, infraNamespace, mode, ready)
+	if reportErr != nil {
+		log.Info("cannot report the consumer portal auth proxy health; will retry", "detail", reportErr)
+	}
+	if ready {
+		// The portal is served: advertise where and how users sign in.
+		if err := r.setPortalStatus(ctx, aitenant, PortalURL(hostname), mode); err != nil && reportErr == nil {
+			reportErr = err
+		}
+	}
+
+	var cleanupErr error
+	if mode == ModeOIDC {
+		cleanupErr = r.cleanupOpenShiftMode(ctx, mtc, infraNamespace)
 	}
 	if !ready {
+		// The not-ready requeue also retries the failed report.
 		log.Info("consumer portal routes are not ready yet; will retry", "namespace", infraNamespace)
+		if cleanupErr != nil {
+			return ctrl.Result{}, cleanupErr
+		}
 		return ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
+	}
+	if err := errors.Join(reportErr, cleanupErr); err != nil {
+		// Routes are fine; retry with error backoff, which retries a
+		// transient conflict quickly instead of waiting for the resync
+		// interval.
+		return ctrl.Result{}, err
 	}
 
 	log.Info("consumer portal auth proxy applied", "namespace", infraNamespace, "hostname", hostname)
 	return ctrl.Result{RequeueAfter: r.ResyncInterval}, nil
 }
 
+// reconcileModeCredentials ensures the sign-in credentials for the mode and
+// returns their hash and the manifests to render. A non-nil stop ends the
+// reconcile with that result and err: on an error, while credentials are
+// still pending, or (OpenShift) when the OAuthClient name is taken by another
+// owner, in which case the portal is torn down with a reason. stop is never
+// nil when err is set.
+func (r *Reconciler) reconcileModeCredentials(ctx context.Context, log logr.Logger, mtc, aitenant *unstructured.Unstructured,
+	mode Mode, infraNamespace, hostname string) (hash, manifestPath string, stop *ctrl.Result, err error) {
+	if mode != ModeOpenShift {
+		hash, ready, err := r.reconcileCredentials(ctx, log, aitenant, infraNamespace)
+		if err != nil {
+			return "", "", &ctrl.Result{}, err
+		}
+		if !ready {
+			res, err := r.waitForOIDCClient(ctx, log, mtc, aitenant, infraNamespace)
+			return "", "", &res, err
+		}
+		return hash, r.ManifestPath, nil, nil
+	}
+	// The controller owns the whole OpenShift sign-in client: it generates the
+	// secrets and registers the OAuthClient for the Gateway's callback URL.
+	hash, err = r.reconcileOAuthCredentials(ctx, aitenant, infraNamespace, mtc.GetNamespace(), hostname)
+	if errors.Is(err, errOAuthClientConflict) {
+		message := oauthClientConflictMessage(OAuthClientName(aitenant))
+		log.Info("the portal's OAuthClient name is taken by another owner; removing the auth proxy", "detail", message)
+		if err := r.disableWithReason(ctx, mtc, infraNamespace, aitenant, ReasonOAuthClientConflict, message); err != nil {
+			return "", "", &ctrl.Result{}, err
+		}
+		// OAuthClients are not watched: re-check on the resync interval
+		// whether the conflicting client is gone.
+		return "", "", &ctrl.Result{RequeueAfter: r.ResyncInterval}, nil
+	}
+	if err != nil {
+		return "", "", &ctrl.Result{}, err
+	}
+	return hash, r.openShiftManifestPath(), nil, nil
+}
+
 // disable removes the auth proxy and releases the finalizer. It is a no-op
 // when this reconciler never deployed the proxy for the MaasTenantConfig.
-func (r *Reconciler) disable(ctx context.Context, mtc *unstructured.Unstructured, infraNamespace string) error {
+// aitenant is the already-resolved owning AITenant when the caller has it;
+// the early paths (deletion, non-default tenant) resolve it lazily so a
+// stale ConsumerPortalProxyReady report is still carried away.
+func (r *Reconciler) disable(ctx context.Context, mtc *unstructured.Unstructured, infraNamespace string, aitenant *unstructured.Unstructured) error {
+	// Drop the proxy health report first and best-effort: a persistent
+	// status-patch failure must not block the finalizer, and running it
+	// before the finalizer check means a removal that previously failed is
+	// retried on every later disable-path reconcile (once the finalizer is
+	// gone this function returns early, so a stale condition would otherwise
+	// never be cleaned). An AITenant this config does not own (e.g. it moved
+	// to another tenant namespace) has no condition of ours to remove, and
+	// failing finalizer release on it would hang the MaasTenantConfig in
+	// deletion forever.
+	if aitenant == nil {
+		resolved, err := r.resolveOwnedAITenant(ctx, mtc)
+		if err != nil {
+			r.Log.Info("skipping consumer portal condition removal: cannot resolve the owning AITenant",
+				"maastenantconfig", mtc.GetNamespace()+"/"+mtc.GetName(), "detail", err)
+		} else {
+			aitenant = resolved
+		}
+	}
+	if err := r.removeProxyCondition(ctx, aitenant); err != nil {
+		r.Log.Info("failed to remove the consumer portal condition",
+			"maastenantconfig", mtc.GetNamespace()+"/"+mtc.GetName(), "detail", err)
+	}
+	return r.teardown(ctx, mtc, infraNamespace, aitenant)
+}
+
+// disableWithReason tears the portal down like disable, but reports why on
+// the ConsumerPortalProxyReady condition (False) instead of removing it: the
+// admin sees what to change rather than a portal that silently never appears.
+func (r *Reconciler) disableWithReason(ctx context.Context, mtc *unstructured.Unstructured, infraNamespace string,
+	aitenant *unstructured.Unstructured, reason, message string) error {
+	generation, _, _ := unstructured.NestedInt64(aitenant.Object, "metadata", "generation")
+	if err := r.setProxyCondition(ctx, aitenant, conditionFalse, reason, message, generation); err != nil {
+		r.Log.Info("failed to report the consumer portal condition",
+			"maastenantconfig", mtc.GetNamespace()+"/"+mtc.GetName(), "detail", err)
+	}
+	return r.teardown(ctx, mtc, infraNamespace, aitenant)
+}
+
+// teardown clears the advertised portal URL, removes everything this
+// controller deployed for the instance, and releases the finalizer. It is a
+// no-op beyond the status cleanup when the proxy was never deployed.
+func (r *Reconciler) teardown(ctx context.Context, mtc *unstructured.Unstructured, infraNamespace string, aitenant *unstructured.Unstructured) error {
+	// A failed status removal must not block the finalizer, but it must not
+	// be forgotten either: it is returned after the cleanup so the reconcile
+	// retries it, finalizer or not, and never leaves a dead link advertised.
+	statusErr := r.removePortalStatus(ctx, aitenant)
+	if statusErr != nil {
+		r.Log.Error(statusErr, "failed to remove the consumer portal status; will retry",
+			"maastenantconfig", mtc.GetNamespace()+"/"+mtc.GetName())
+		statusErr = fmt.Errorf("remove consumer portal status: %w", statusErr)
+	}
 	if !controllerutil.ContainsFinalizer(mtc, CleanupFinalizer) {
-		return nil
+		return statusErr
 	}
 	if infraNamespace != "" {
 		if err := r.cleanup(ctx, mtc.GetNamespace(), infraNamespace); err != nil {
 			return err
 		}
+	}
+	// The cluster-scoped OAuthClient does not need the infrastructure
+	// namespace, so it is removed even when status.infraNamespace is empty;
+	// releasing the finalizer without it would leak the client.
+	if err := r.cleanupOpenShiftMode(ctx, mtc, infraNamespace); err != nil {
+		return err
 	}
 	// The optimistic lock keeps this merge patch, which replaces the whole
 	// finalizers array, from dropping another controller's finalizer.
@@ -496,7 +720,7 @@ func (r *Reconciler) disable(ctx context.Context, mtc *unstructured.Unstructured
 	if err := r.Client.Patch(ctx, mtc, patch); err != nil {
 		return fmt.Errorf("remove finalizer: %w", err)
 	}
-	return nil
+	return statusErr
 }
 
 // dashboardNamespace returns the namespace containing the consumer portal
@@ -663,20 +887,7 @@ func (r *Reconciler) cleanup(ctx context.Context, instance, namespace string) er
 	}
 	// Credentials the controller built are removed; an administrator's
 	// hand-made Secret is left alone.
-	secret := &corev1.Secret{}
-	if err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: CredentialsSecretName}, secret); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("get Secret %s/%s: %w", namespace, CredentialsSecretName, err)
-	}
-	if secret.GetLabels()[tenant.LabelManagedBy] != tenant.ManagedByAIGatewayController {
-		return nil
-	}
-	if err := r.Client.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete Secret %s/%s: %w", namespace, CredentialsSecretName, err)
-	}
-	return nil
+	return r.deleteManagedSecret(ctx, namespace, CredentialsSecretName)
 }
 
 func (r *Reconciler) ensureFinalizer(ctx context.Context, mtc *unstructured.Unstructured) error {
@@ -1063,6 +1274,14 @@ func (r *Reconciler) providerCAKeys(ctx context.Context, namespace string) ([]st
 		return nil, "", nil
 	}
 	return keys, hex.EncodeToString(sum.Sum(nil))[:16], nil
+}
+
+// openShiftManifestPath returns the OpenShift sign-in kustomize entrypoint.
+func (r *Reconciler) openShiftManifestPath() string {
+	if r.OpenShiftManifestPath != "" {
+		return r.OpenShiftManifestPath
+	}
+	return filepath.Join(filepath.Dir(filepath.Clean(r.ManifestPath)), "openshift")
 }
 
 func (r *Reconciler) authorinoNamespace() string {

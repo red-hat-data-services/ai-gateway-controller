@@ -2,6 +2,9 @@ approvers:
   - nerdalert
   - jland-redhat
   - ishitasequeira
+  - mariusdanciu
+  - rpancham
+  - yu-teo
   - chaitanya1731
   - ryancham715
   - aslakknutsen
@@ -15,6 +18,9 @@ reviewers:
   - nerdalert
   - jland-redhat
   - ishitasequeira
+  - mariusdanciu
+  - rpancham
+  - yu-teo
   - chaitanya1731
   - ryancham715
   - shaneutt
