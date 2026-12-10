@@ -65,6 +65,13 @@ overlay candidates and reports `Ready=False/NoRoutes`, even when a referenced
 provider is missing or unready. Unrelated models retain their serving state.
 Readiness-driven final-provider withdrawal remains tracked in issue #106.
 
+A model whose own provider references cannot be resolved as written (two
+active references to one provider, an unresolved path placeholder, an invalid
+`targetModel` or a `tls.*` override of the provider's shared transport) reports
+`Ready=False/InvalidProviderRef` and is left out of the routes, the overlay and
+the ExtProc runtime; a route it served before is withdrawn, and the other
+models of its namespace are still published.
+
 The controller stages provider withdrawal for tenant-local and Gateway-attached
 models: the reduced overlay must be observed by the serving ExtProc revision,
 then the request-drain interval must elapse before old routes, credentials, and
@@ -121,6 +128,14 @@ since there is no tenant transport to clean up. Once a claim arrives (an
 `AITenant` is created for the namespace), the next reconcile moves it to the
 tenant path and the `Pending` gate above.
 
+A provider's name also names its transport, so it is checked before anything
+is applied. A name no namespace can use (over 63 characters, or whose hashed
+Service name would contain a dot) is reported `Failed`/`InvalidName`, and its
+models report `ProviderNotReady`. Its own namespace needs the Service
+`provider-<name>`, so at most 54 characters and no dot: any other provider is
+`Ready` without transport there and serves only other namespaces, and a model
+of its own namespace that references it reports `InvalidProviderRef`.
+
 A tenant resolution failure (an unreadable `AITenant`, or one whose ownership is
 inconsistent with the tenant configuration) claims the provider and reports
 `Pending`/`TenantNotReady` before returning the error. Returning a bare error
@@ -162,6 +177,16 @@ the OpenAI-compatible API. There is no separate target-model rewrite setting.
 This keeps translation-specific fields and their ExtProc compatibility
 requirement opt-in while retaining the route and provider selection supported
 by `origin/main` when translation is disabled.
+
+A provider reference that only works with the provider profile therefore
+requires the setting (`resolver.APITranslationRequirement`): an Anthropic
+Messages reference, a `targetModel` that differs from the model name clients
+send (`spec.modelName`, else `metadata.name`), and a reference to an `azure` or
+`azure-openai` provider, whose deployment path and `api-key` header come from
+the profile. Without the setting such a reference is excluded as
+`APITranslationDisabled`; a model whose every reference is excluded reports
+`Ready=False/APITranslationDisabled` instead of `Ready` while its requests
+fail, and its previously served route is withdrawn.
 
 If a deleting ExternalModel has no resolvable `MaasTenantConfig`/`AITenant` and
 there are sibling models, deletion is conservative: it will not rebuild shared
@@ -380,7 +405,60 @@ doc comment for the full state machine this mirrors. In short:
   the selector object disappeared.
 - After a full, successful switch-off cleanup (`Reconciler.cleanup`), this
   controller writes `cleanup-complete` (`MarkPayloadProcessingCleanupComplete`)
-  so maas-controller may claim to absent and (re)deploy legacy IPP.
+  so maas-controller may claim to absent and (re)deploy legacy IPP. A tenant
+  switched away while the status is absent had at most a standby next to IPP:
+  the cleanup removes it and its marker, and the status stays absent.
+
+#### IPP to Praxis handover without a serving gap (RHAI-48850)
+
+The handshake above deletes IPP before Praxis starts, because both use the
+same names. To keep a tenant served through the switch, maas-controller asks
+for a **standby** first: the pre- and post-auth ExtProc under names IPP does
+not hold (`tenant.StandbyID`, for example `payload-processing--praxis-<tenant>`).
+Two more `MaasTenantConfig` annotations carry this; see maas-controller's
+`tenantreconcile.AnnotationPayloadProcessingHandover` doc comment for its side.
+
+| `payload-processing-status` | `payload-processing-handover` (maas-controller) | `praxis-standby` (this controller) | This controller |
+|---|---|---|---|
+| absent | `requested` | absent, `staging` | Applies the standby without EnvoyFilters and without ExternalModel resources; writes `ready` once both Deployments are available. |
+| `steady` | `requested` | `ready` | IPP's writers are stopped and IPP still serves. Once the standby is available, applies the tenant's EnvoyFilter over maas-controller's, in place; writes `active`. |
+| `steady` | `draining` | `active` | Serves from the standby. IPP finishes its requests under the tenant's names and maas-controller deletes it. |
+| `steady` | absent | `active` | Applies the ExtProc under the tenant's own names, moves the EnvoyFilters to it once it is available; writes `retiring`. |
+| `steady` | absent | `retiring` | Deletes the standby after the drain and removes the marker. The tenant is as if it had always run Praxis. |
+
+- The EnvoyFilters and the ExternalModel ExtProc keep the tenant's own names
+  under a standby identifier (`canonicalID`): the handover never has two
+  EnvoyFilters, and the ExternalModel ExtProc does not move twice.
+- The tenant settles on its own names because everything else, including the
+  switch back to IPP and existing tooling, expects Praxis under them. The cost
+  is a second EnvoyFilter change and a second drain.
+- Under a standby identifier every EnvoyFilter, the ExternalModel filters
+  included, names the shared ExtProc clusters with the `-standby` suffix, and
+  while the standby marker is set the tenant's own EnvoyFilter defines them
+  next to its own (`separateStandbyClusters`). Envoy resets every stream on a cluster whose
+  definition changes, so the gateway moves by its filters naming other
+  clusters, never by sending a cluster elsewhere: an open connection keeps the
+  filters and clusters it had until the gateway's listener drain ends (45 s
+  with the default OpenShift gateway proxy settings). That drain, not the
+  handover drain, bounds a response that streams across either move.
+- The drain is 2 minutes, or `maas.opendatahub.io/payload-processing-handover-drain`
+  (0s to 30m) on the `MaasTenantConfig`. Both controllers read it. A drain
+  shorter than the listener drain, `0s` included, deletes the replaced ExtProc
+  while open connections can still call it, and cuts those responses before
+  the listener drain ends.
+- A request withdrawn while the status is absent (the migration gate blocked,
+  or maas-controller fell back to deleting IPP first) deletes the standby. A
+  maas-controller without the handover never sets the request, and the
+  handshake above runs unchanged.
+- The answer `staging` and maas-controller's fallback are each written against
+  the version of the `MaasTenantConfig` their controller read. Of an answer and
+  a fallback decided at the same moment only the first lands, and the other
+  controller reads it before it tries again.
+- While a standby exists the tenant runs two ExtProc sets: IPP and the standby,
+  then the standby and the tenant's own.
+- Not covered: ExternalModels are served by IPP until the takeover and by the
+  ExternalModel ExtProc only after it, so they can see a gap; the switch back
+  to IPP still deletes Praxis first.
 
 ### Plugins ConfigMap migration gate (RHOAIENG-98846)
 
@@ -606,18 +684,29 @@ reference them.
 
 ### Consumer portal auth proxy
 
-`pkg/consumerportal` reconciles the MaaS consumer portal OIDC auth proxy
+`pkg/consumerportal` reconciles the MaaS consumer portal auth proxy
 (`kube-auth-proxy`) described in ODH-ADR-MS-0008. It watches
 `MaasTenantConfig` and the default `AITenant`, independent of the RHOAI
-Platform `GatewayConfig`. The MVP scope is limited to the default `AITenant`
-in OIDC mode. OpenShift OAuth mode continues to use the existing consumer
-portal route on the RHOAI Platform Gateway and requires no resources from this
-controller.
+Platform `GatewayConfig`. The scope is limited to the default `AITenant`.
 
-When the default `AITenant` is ready, has a `status.gatewayRef`, sets
-`spec.oidc.issuerUrl`, and does not set `spec.consumerPortal.enabled: false`,
-the controller applies `config/manifests/consumer-portal/base` into
-`MaasTenantConfig.status.infraNamespace`: a ServiceAccount, Deployment,
+The portal signs users in one of two ways, chosen per tenant with no extra
+field:
+
+| Default `AITenant` | Cluster `authentications.config.openshift.io/cluster` `spec.type` | Sign-in mode |
+|---|---|---|
+| sets `spec.oidc.issuerUrl` | any | **OIDC**: the tenant's external provider |
+| no `spec.oidc` | `""` or `IntegratedOAuth` | **OpenShift**: the cluster OAuth server |
+| no `spec.oidc` | `OIDC`, `None`, or not OpenShift | none: the portal is removed and `ConsumerPortalProxyReady` is `False` with reason `ClusterAuthUnsupported` |
+
+One proxy runs one provider, so a tenant's portal uses one mode at a time. API
+and model traffic on the Gateway are unaffected: maas-controller's AuthPolicy
+keeps accepting API keys, OIDC JWTs and Kubernetes tokens together.
+
+When the default `AITenant` is ready, has a `status.gatewayRef`, has a sign-in
+mode, and does not set `spec.consumerPortal.enabled: false`, the controller
+applies `config/manifests/consumer-portal/base` (OIDC) or
+`config/manifests/consumer-portal/openshift` (OpenShift, a kustomization over
+`base`) into `MaasTenantConfig.status.infraNamespace`: a ServiceAccount, Deployment,
 Service, and NetworkPolicy named `maas-consumer-portal-auth-proxy`. The proxy serves
 TLS on port 4180 with a service-ca certificate, trusts
 `odh-trusted-ca-bundle` for the OIDC issuer, and accepts traffic only from the
@@ -660,12 +749,110 @@ routes to report `Accepted` and `ResolvedRefs`. Authorino validates browser
 sessions by calling the proxy's `/oauth2/auth` endpoint directly and redirects
 unauthenticated portal requests to `/oauth2/start`.
 
-The proxy reads its client and cookie secrets from
+The portal route's `/maas-portal` PathPrefix rule also sets two request
+headers for the shared maas-ui BFF: `x-maas-tenant` to the `AITenant`'s name
+(for the default tenant, `models-as-a-service`) and `x-maas-api-url` to that
+tenant's maas-api URL (the external gateway hostname with the `/maas-api`
+prefix). The BFF reads them to determine which tenant to serve the request
+from. Gateway API `set` semantics overwrite any client-supplied value, so
+the headers cannot be spoofed through the gateway (in-cluster callers can
+still reach the BFF directly), but they remain routing hints only, not
+authorization: the service still enforces access with the user's own token.
+The redirect rule for the bare `/maas-portal` path and the
+`maas-consumer-portal-oauth2` route do not set them.
+
+In OIDC mode the proxy reads its client and cookie secrets from
 `maas-consumer-portal-auth-proxy-creds` in the same namespace. Until that Secret
-exists the controller does not apply the proxy. Because the proxy lives in
+exists the controller does not apply the proxy.
+
+In OpenShift mode the controller owns the whole sign-in client. It registers a
+cluster-scoped `OAuthClient` named `maas-consumer-portal-<AITenant name>` with
+the Gateway callback as its only redirect URI and `grantMethod: auto`, and keeps
+the generated client and cookie secrets in
+`maas-consumer-portal-auth-proxy-oauth-creds`. The client is created only when
+absent and updated only when it carries this controller's managed-by and
+portal-instance labels (fenced on the `resourceVersion` it read). If another
+owner's `OAuthClient` already has the name, nothing is overwritten: the portal
+is removed and `ConsumerPortalProxyReady` is `False` with reason
+`OAuthClientConflict`, re-checked on the resync interval. Cleanup only
+considers that deterministic name (no cluster-wide list), only deletes it when
+it carries this instance's labels, and fences the delete on the UID it read; it
+also runs when `status.infraNamespace` is empty, so the cluster-scoped client
+is never leaked by releasing the finalizer. That Secret is separate from the
+OIDC one, so switching modes never rewrites credentials an administrator
+provided. The overlay changes only what depends on the provider:
+`--provider=openshift` with `--scope=user:full` (the BFF calls the Kubernetes
+API and maas-api with the user's token, as on the RHOAI dashboard Gateway),
+the service account token mount (the provider trusts the service account CA to
+reach the API server, so no `--provider-ca-file` is passed), and the session
+AuthPolicy. There, bearer tokens are checked with a Kubernetes TokenReview
+whose audience is the cluster's service account issuer
+(`authentications.config.openshift.io/cluster` `spec.serviceAccountIssuer`,
+falling back to `https://kubernetes.default.svc` when unset) instead of JWT
+validation — Authorino requires an explicit audience, and with none it
+reviews the token against the protected service's host name, which no token
+carries. The OIDC client binding (`iss`/`azp`) is replaced by
+an OAuth-token check, and `x-maas-identity` carries `"source": "openshift"`
+with the username and groups. The portal is for people: a bearer token is
+accepted only when the TokenReview reports OpenShift OAuth scopes
+(`scopes.authorization.openshift.io` in `user.extra`). Service account tokens
+also pass a TokenReview but carry no OAuth scopes, so they get the sign-in
+redirect; workloads use the API path, which keeps accepting Kubernetes tokens.
+The response headers the BFF reads are the same in both modes, with two
+differences: `x-forwarded-id-token` carries the access token because OpenShift
+OAuth has no ID token, and `x-auth-request-email` is empty for bearer-token
+requests (a TokenReview has no email; browser sessions get the proxy's
+`<user>@cluster.local` placeholder), so the BFF must not rely on the email to
+identify OpenShift users. Switching back to OIDC deletes the `OAuthClient` and
+its Secret.
+
+RBAC keeps the `oauthclients` grant to the portal's own client: `create` is
+unscoped (RBAC cannot scope create by name), while `get`, `update`, `patch`
+and `delete` are limited with `resourceNames` to
+`maas-consumer-portal-models-as-a-service`, the default tenant's client, and
+nothing lists or watches OAuthClients. Serving the portal for more tenants will
+need their client names added. Accepted risk: the OAuth client secret is stored
+in the cluster-scoped `OAuthClient`, readable by anyone allowed to read
+OAuthClients, as for every OpenShift OAuth client.
+
+The OpenShift credentials Secret and the `OAuthClient` carry no owner
+references, like the rest of the auth proxy objects: the `OAuthClient` is
+cluster-scoped and the Secret lives in the infrastructure namespace, so neither
+the namespaced AITenant nor the `MaasTenantConfig` (another namespace) can own
+them. The cleanup finalizer and the managed-by and portal-instance labels
+remove them on teardown and on a switch back to OIDC instead.
+
+`ConsumerPortalProxyReady` is the portal's readiness signal: besides the proxy
+health reasons, `ClusterAuthUnsupported` and `OAuthClientConflict`, it reports
+`RoutesNotReady` while the proxy is healthy but the portal HTTPRoutes are not yet
+Accepted with resolved references, and its message names the sign-in mode. Once
+the routes are ready the controller publishes
+`AITenant.status.consumerPortal.url` (`https://<gateway host>/maas-portal/`) and
+`status.consumerPortal.authMode` (`OIDC` or `OpenShift`) as plain data, and
+clears them when the portal is torn down; a failed removal is retried even
+after the finalizer is released. On a switch back to OIDC the active mode is
+published before the old OAuthClient is removed, so a failing cleanup cannot
+keep the previous mode advertised. Because the proxy lives in
 another namespace than its `MaasTenantConfig`, cleanup uses the
 `ai-gateway-controller.opendatahub.io/consumer-portal-cleanup` finalizer and
 deletes only objects labeled as managed by this controller.
+
+The portal follows the default AITenant's state:
+
+| AITenant | Consumer portal |
+|----------|-----------------|
+| Ready (status current, not `Failed`) | reconciled normally |
+| Pending (status not current yet) | left as is; retried |
+| `Failed` | frozen: keeps serving its last configuration, nothing is applied or deleted, `ConsumerPortalProxyReady` is `False` with reason `AITenantFailed` and the tenant's own Ready reason and message; `status.consumerPortal` stays published; retried |
+| Terminating, or deleted while its `MaasTenantConfig` remains | torn down, finalizer released |
+
+A `Failed` tenant is frozen rather than torn down because maas-controller keeps
+a Failed tenant's existing resources running, and rather than reconciled
+because on `GatewayClaimFailed` the tenant's `status.gatewayRef` names a
+Gateway it does not own, so nothing may be rendered from it. Setting
+`consumerPortal.enabled: false` still removes the portal of a Failed tenant. A
+cached NotFound for the AITenant is confirmed with a live read before the
+portal is torn down, so informer lag never removes it.
 
 Changes to the tenant client Secret or `odh-trusted-ca-bundle` roll the proxy
 automatically; the controller hashes each input into a separate pod-template
@@ -823,7 +1010,8 @@ ai-gateway-controller/
 | `--resync-interval` | `5m` | `RequeueAfter` once a tenant's resources are applied, so drift gets corrected periodically even without a new `AITenant` watch event |
 | `--deletion-timeout` | `10m` | Maximum time to retry praxis-extproc cleanup for a tenant before force-removing `PraxisCleanupFinalizer` without confirming cleanup succeeded; `0` disables the timeout and retries indefinitely |
 | `--kube-auth-proxy-image` | `RELATED_IMAGE_ODH_KUBE_AUTH_PROXY_IMAGE`, else `quay.io/opendatahub/odh-kube-auth-proxy:odh-stable` | Consumer portal auth proxy image |
-| `--consumer-portal-manifest-path` | `/config/manifests/consumer-portal/base` | Kustomize entrypoint for the consumer portal auth proxy |
+| `--consumer-portal-manifest-path` | `/config/manifests/consumer-portal/base` | Kustomize entrypoint for the consumer portal auth proxy (OIDC sign-in) |
+| `--consumer-portal-openshift-manifest-path` | `/config/manifests/consumer-portal/openshift` | Kustomize entrypoint for the consumer portal auth proxy (OpenShift sign-in) |
 | `--authorino-namespace` | `kuadrant-system` | Authorino namespace allowed through the auth proxy NetworkPolicy |
 | `--consumer-portal-dashboard-namespace` | `redhat-ods-applications` | Namespace containing the consumer portal Service |
 | `--leader-elect` | `false` | Enable when running multiple replicas |

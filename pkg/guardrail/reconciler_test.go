@@ -1381,8 +1381,8 @@ func TestReconcileRequeuesOnStatusConflict(t *testing.T) {
 				cacheFuncs:   conflict,
 			})
 			res := f.reconcile(t, consumerNS)
-			if res != (ctrl.Result{Requeue: true}) {
-				t.Fatalf("Result = %#v, want an immediate requeue on a status conflict", res)
+			if res != (ctrl.Result{RequeueAfter: time.Second}) {
+				t.Fatalf("Result = %#v, want a short requeue on a status conflict", res)
 			}
 			if got := len(f.events); got != 0 {
 				t.Fatalf("%d events emitted, want 0 when the status patch conflicted", got)

@@ -40,6 +40,13 @@ spec:
         # on success instead.
         - type: RequestHeaderModifier
           requestHeaderModifier:
+            # Identifies the tenant and its maas-api endpoint for the BFF;
+            # `set` overwrites any client-supplied value.
+            set:
+              - name: x-maas-tenant
+                value: CONSUMER_PORTAL_TENANT_NAME
+              - name: x-maas-api-url
+                value: CONSUMER_PORTAL_TENANT_API_URL
             remove:
               - x-auth-request-preferred-username
               - x-auth-request-groups
