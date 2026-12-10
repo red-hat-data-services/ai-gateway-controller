@@ -47,6 +47,7 @@ func renderTestResources(t *testing.T) []unstructured.Unstructured {
 		GatewayNamespace:    testGatewayNamespace,
 		GatewayListenerName: "web-secure",
 		AuthorinoNamespace:  DefaultAuthorinoNamespace,
+		TenantName:          tenant.DefaultAITenantName,
 	})
 }
 
@@ -334,6 +335,81 @@ func TestRenderStripsClientIdentityHeaders(t *testing.T) {
 	}
 	if cacheControl != "no-store" {
 		t.Errorf("route Cache-Control = %q, want no-store", cacheControl)
+	}
+}
+
+// tenantHeaderValues returns the values a route rule's RequestHeaderModifier
+// sets for the named header (empty when the rule sets none).
+func tenantHeaderValues(rule map[string]any, header string) []string {
+	filters, _, _ := unstructured.NestedSlice(rule, "filters")
+	var values []string
+	for _, f := range filters {
+		filter, ok := f.(map[string]any)
+		if !ok || filter["type"] != "RequestHeaderModifier" {
+			continue
+		}
+		sets, _, _ := unstructured.NestedSlice(filter, "requestHeaderModifier", "set")
+		for _, s := range sets {
+			if m, ok := s.(map[string]any); ok && m["name"] == header {
+				value, _ := m["value"].(string)
+				values = append(values, value)
+			}
+		}
+	}
+	return values
+}
+
+// setsNoTenantHeaders reports whether a rule sets none of the tenant headers.
+func setsNoTenantHeaders(rule map[string]any) bool {
+	for _, header := range []string{"x-maas-tenant", "x-maas-api-url"} {
+		if len(tenantHeaderValues(rule, header)) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func TestRenderSetsTenantHeadersOnPortalRule(t *testing.T) {
+	resources := renderTestResources(t)
+
+	// The proxy rule sets the tenant and its maas-api URL for the BFF.
+	portal := findResource(t, resources, "HTTPRoute", PortalRouteName)
+	rules, _, _ := unstructured.NestedSlice(portal.Object, "spec", "rules")
+	if len(rules) != 2 {
+		t.Fatalf("portal route has %d rules, want 2", len(rules))
+	}
+	prefixRule, ok := rules[1].(map[string]any)
+	if !ok {
+		t.Fatalf("portal route rule 1 is %T, want map", rules[1])
+	}
+	if values := tenantHeaderValues(prefixRule, "x-maas-tenant"); !slices.Equal(values, []string{tenant.DefaultAITenantName}) {
+		t.Errorf("proxy rule x-maas-tenant = %v, want [%s]", values, tenant.DefaultAITenantName)
+	}
+	wantURL := "https://" + testHostname + "/maas-api"
+	if values := tenantHeaderValues(prefixRule, "x-maas-api-url"); !slices.Equal(values, []string{wantURL}) {
+		t.Errorf("proxy rule x-maas-api-url = %v, want [%s]", values, wantURL)
+	}
+
+	// The bare-prefix redirect rule doesn't set the headers.
+	redirectRule, ok := rules[0].(map[string]any)
+	if !ok {
+		t.Fatalf("portal route rule 0 is %T, want map", rules[0])
+	}
+	if !setsNoTenantHeaders(redirectRule) {
+		t.Errorf("redirect rule sets tenant headers")
+	}
+
+	// The oauth2 route never carries them.
+	oauth := findResource(t, resources, "HTTPRoute", OAuthRouteName)
+	oauthRules, _, _ := unstructured.NestedSlice(oauth.Object, "spec", "rules")
+	for i, r := range oauthRules {
+		rule, ok := r.(map[string]any)
+		if !ok {
+			continue
+		}
+		if !setsNoTenantHeaders(rule) {
+			t.Errorf("oauth2 rule %d sets tenant headers", i)
+		}
 	}
 }
 

@@ -1,0 +1,116 @@
+# OpenShift tokens are opaque (sha256~...), not JWTs: the direct-token path is
+# checked with a Kubernetes TokenReview instead of JWT validation, the OIDC
+# client binding (iss/azp) does not apply, and the identity is built from the
+# TokenReview user or the proxy's x-auth-request-* response headers.
+#
+# The portal is for people: the direct-token path only accepts OpenShift OAuth
+# access tokens, which carry scopes.authorization.openshift.io in the
+# TokenReview user.extra. Service account tokens pass a TokenReview too but
+# carry no OAuth scopes, so they are rejected (redirect to sign-in) instead of
+# letting any workload drive the portal; workloads use the API path.
+- op: remove
+  path: /spec/rules/authentication/direct-jwt
+- op: add
+  path: /spec/rules/authentication/direct-token
+  value:
+    priority: 0
+    # The audience must be named explicitly: with none, Authorino reviews
+    # the token against the protected service's host name, which no token
+    # carries. The value is rendered from the cluster's service account
+    # issuer (see pkg/consumerportal).
+    kubernetesTokenReview:
+      audiences:
+        - CONSUMER_PORTAL_TOKENREVIEW_AUDIENCE
+    credentials:
+      authorizationHeader:
+        prefix: Bearer
+- op: remove
+  path: /spec/rules/authorization/client-bound
+- op: add
+  path: /spec/rules/authorization/openshift-oauth-token
+  value:
+    priority: 1
+    when:
+      # Same guard as the OIDC client binding: only a presented bearer token
+      # (not the anonymous browser identity) is checked.
+      - predicate: '!has(auth.identity.anonymous) || auth.identity.anonymous == false'
+    patternMatching:
+      patterns:
+        - predicate: has(auth.identity.user) && has(auth.identity.user.extra) && 'scopes.authorization.openshift.io' in auth.identity.user.extra
+- op: replace
+  path: /spec/rules/authorization/session-and-identity/opa/rego
+  value: |
+    allow = true
+
+    login_location := sprintf("/oauth2/start?rd=%s", [urlquery.encode(input.context.request.http.path)])
+
+    # Only application cookies reach the BFF; the proxy session
+    # cookie(s) are stripped from the forwarded request.
+    application_cookies := concat("; ", [entry |
+      raw := split(object.get(input.context.request.http.headers, "cookie", ""), ";")[_]
+      entry := trim_space(raw)
+      entry != ""
+      name := trim_space(split(entry, "=")[0])
+      not startswith(name, "_maas_consumer_proxy")
+    ])
+
+    identity = result {
+      not input.auth.identity.anonymous
+      user := object.get(input.auth.identity, "user", {})
+      username := object.get(user, "username", "")
+      username != ""
+      authorization := input.context.request.http.headers.authorization
+      result := {
+        "authenticated": true,
+        "authorization": authorization,
+        # OpenShift OAuth has no ID token: the presented access token is
+        # forwarded under both token headers.
+        "id_token": trim_prefix(authorization, "Bearer "),
+        "username": username,
+        "email": "",
+        "groups": object.get(user, "groups", [])
+      }
+    } else = result {
+      input.auth.identity.anonymous
+      cookie := object.get(input.context.request.http.headers, "cookie", "")
+      cookie != ""
+      response := http.send({
+        "method": "GET",
+        "url": "CONSUMER_PORTAL_PROXY_URL",
+        "headers": {"Cookie": cookie},
+        "tls_ca_cert_file": "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+        "timeout": "2s",
+        "cache": false,
+        "enable_redirect": false,
+        "raise_error": false
+      })
+      {200, 202}[response.status_code]
+      token := object.get(response.headers, "x-auth-request-access-token", [""])[0]
+      token != ""
+      usernames := [user |
+        user := [object.get(response.headers, "x-auth-request-preferred-username", [""])[0], object.get(response.headers, "x-auth-request-user", [""])[0]][_]
+        user != ""
+      ]
+      username := usernames[0]
+      groups := [group |
+        group := trim_space(split(object.get(response.headers, "x-auth-request-groups", [""])[0], ",")[_])
+        group != ""
+      ]
+      result := {
+        "authenticated": true,
+        # The verified token replaces any client-supplied value on the
+        # session path.
+        "authorization": concat("", ["Bearer ", token]),
+        "id_token": token,
+        "username": username,
+        "email": object.get(response.headers, "x-auth-request-email", [""])[0],
+        "groups": groups
+      }
+    } else = {"authenticated": false}
+
+    identity_header := json.marshal({"source": "openshift", "claims": {
+      "sub": object.get(identity, "username", ""),
+      "preferred_username": object.get(identity, "username", ""),
+      "email": object.get(identity, "email", ""),
+      "groups": object.get(identity, "groups", [])
+    }})

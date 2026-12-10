@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -76,6 +77,8 @@ func testScheme() *runtime.Scheme {
 		{gvkReferenceGrant.Group, gvkReferenceGrant.Version, gvkReferenceGrant.Kind},
 		{gvkAuthPolicy.Group, gvkAuthPolicy.Version, gvkAuthPolicy.Kind},
 		{gvkDestinationRule.Group, gvkDestinationRule.Version, gvkDestinationRule.Kind},
+		{gvkOAuthClient.Group, gvkOAuthClient.Version, gvkOAuthClient.Kind},
+		{gvkClusterAuthentication.Group, gvkClusterAuthentication.Version, gvkClusterAuthentication.Kind},
 	} {
 		gv := tenant.AITenantGVK.GroupVersion()
 		gv.Group, gv.Version = gvk.group, gvk.version
@@ -365,6 +368,10 @@ func managedProxyDeployment() *appsv1.Deployment {
 type recorder struct {
 	mu      sync.Mutex
 	objects map[string]*unstructured.Unstructured
+	// byKey holds every applied object as Kind/namespace/name; the fake
+	// client does not persist applies to existing objects, so assertions on
+	// what a reconcile rendered read from here.
+	byKey   map[string]*unstructured.Unstructured
 	applied []string
 	gets    []string
 	deleted []string
@@ -400,6 +407,10 @@ func (r *recorder) funcs() interceptor.Funcs {
 						r.objects = map[string]*unstructured.Unstructured{}
 					}
 					r.objects[u.GetKind()] = u.DeepCopy()
+					if r.byKey == nil {
+						r.byKey = map[string]*unstructured.Unstructured{}
+					}
+					r.byKey[u.GetKind()+"/"+u.GetNamespace()+"/"+u.GetName()] = u.DeepCopy()
 				}
 				r.mu.Unlock()
 				existing, ok := obj.DeepCopyObject().(client.Object)
@@ -456,7 +467,14 @@ func newReconcilerWithEndpointSlices(
 			objects = append(objects, newGatewayEndpointSlice(service))
 		}
 	}
-	c := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(objects...).WithInterceptorFuncs(rec.funcs()).Build()
+	aitenantStatus := &unstructured.Unstructured{}
+	aitenantStatus.SetGroupVersionKind(tenant.AITenantGVK)
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme()).
+		WithObjects(objects...).
+		WithInterceptorFuncs(rec.funcs()).
+		WithStatusSubresource(aitenantStatus).
+		Build()
 	return &Reconciler{
 		Client:         c,
 		APIReader:      c,
@@ -464,6 +482,33 @@ func newReconcilerWithEndpointSlices(
 		ManifestPath:   testManifestPath,
 		Image:          "quay.io/example/kube-auth-proxy:test",
 		ResyncInterval: 5 * time.Minute,
+	}, rec
+}
+
+// newReconcilerWithOverrides is newReconciler with interceptor functions
+// replaced (for example to fail a status patch); unset fields keep the
+// recorder's behavior.
+func newReconcilerWithOverrides(t *testing.T, override func(*interceptor.Funcs), objects ...client.Object) (*Reconciler, *recorder) {
+	t.Helper()
+	rec := &recorder{}
+	funcs := rec.funcs()
+	override(&funcs)
+	aitenantStatus := &unstructured.Unstructured{}
+	aitenantStatus.SetGroupVersionKind(tenant.AITenantGVK)
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme()).
+		WithObjects(objects...).
+		WithInterceptorFuncs(funcs).
+		WithStatusSubresource(aitenantStatus).
+		Build()
+	return &Reconciler{
+		Client:                c,
+		APIReader:             c,
+		Log:                   logr.Discard(),
+		ManifestPath:          testManifestPath,
+		OpenShiftManifestPath: testOpenShiftManifestPath,
+		Image:                 "quay.io/example/kube-auth-proxy:test",
+		ResyncInterval:        5 * time.Minute,
 	}, rec
 }
 
@@ -847,6 +892,46 @@ func TestReconcilePrefersListenerHostnameOverFallbacks(t *testing.T) {
 		dashboardService(),
 	)
 	assertPortalAppliedWithHostname(t, r, rec, testHostname)
+}
+
+// The portal route sets x-maas-tenant to the AITenant's name and
+// x-maas-api-url to the tenant's maas-api URL.
+func TestReconcileSetsTenantHeaders(t *testing.T) {
+	r, rec := newReconciler(t,
+		newMTC(tenant.DefaultAITenantName, testInfraNamespace),
+		newAITenant(aitenantOpts{issuer: testIssuer}),
+		newGateway(httpsListener(testHostname)),
+		adminCredentialsSecret(),
+		dashboardService(),
+	)
+	res := reconcileMTC(t, r)
+	if res.RequeueAfter != r.ResyncInterval {
+		t.Fatalf("RequeueAfter = %v, want resync interval %v", res.RequeueAfter, r.ResyncInterval)
+	}
+	route := rec.byKey["HTTPRoute/"+testInfraNamespace+"/"+PortalRouteName]
+	if route == nil {
+		t.Fatal("portal HTTPRoute was not applied")
+	}
+	rules, _, _ := unstructured.NestedSlice(route.Object, "spec", "rules")
+	if len(rules) != 2 {
+		t.Fatalf("portal route has %d rules, want 2", len(rules))
+	}
+	prefixRule, ok := rules[1].(map[string]any)
+	if !ok {
+		t.Fatalf("portal route rule 1 is %T, want map", rules[1])
+	}
+	values := tenantHeaderValues(prefixRule, "x-maas-tenant")
+	if len(values) > 1 {
+		t.Errorf("x-maas-tenant set %d times, want once", len(values))
+	}
+	if len(values) != 1 || values[0] != tenant.DefaultAITenantName {
+		t.Errorf("x-maas-tenant = %v, want [%s]", values, tenant.DefaultAITenantName)
+	}
+	wantURL := "https://" + testHostname + "/maas-api"
+	urls := tenantHeaderValues(prefixRule, "x-maas-api-url")
+	if len(urls) != 1 || urls[0] != wantURL {
+		t.Errorf("x-maas-api-url = %v, want [%s]", urls, wantURL)
+	}
 }
 
 // assertPortalAppliedWithHostname reconciles once and asserts the portal was
@@ -1256,7 +1341,9 @@ func TestReconcileRemovesAuthProxyWhenNotWanted(t *testing.T) {
 		mtc      *unstructured.Unstructured
 		aitenant *unstructured.Unstructured
 	}{
-		"no OIDC issuer (OpenShift mode)": {
+		// No Authentication config in the fake cluster: no OpenShift OAuth
+		// server to fall back to.
+		"no OIDC issuer and no OpenShift OAuth": {
 			mtc:      withFinalizer(newMTC(tenant.DefaultAITenantName, testInfraNamespace)),
 			aitenant: newAITenant(aitenantOpts{}),
 		},
@@ -1872,5 +1959,617 @@ func TestCleanupDeletesOnlyManagedCredentials(t *testing.T) {
 	}
 	if err := r.Client.Get(context.Background(), types.NamespacedName{Namespace: testInfraNamespace, Name: CredentialsSecretName}, &corev1.Secret{}); err != nil {
 		t.Errorf("administrator credentials Secret was deleted: %v", err)
+	}
+}
+
+// availableProxyDeployment returns the auth proxy Deployment with an
+// Available status condition, as the kube controller manager reports once
+// the proxy rolls out.
+func availableProxyDeployment() *appsv1.Deployment {
+	d := managedProxyDeployment()
+	d.Status.Conditions = []appsv1.DeploymentCondition{{
+		Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue,
+		Reason: "MinimumReplicasAvailable", Message: "Deployment has minimum availability.",
+	}}
+	d.Status.ReadyReplicas = 1
+	// A completed rollout of the current template.
+	d.Status.Replicas = 1
+	d.Status.UpdatedReplicas = 1
+	d.Status.AvailableReplicas = 1
+	return d
+}
+
+// crashLoopingProxyPod returns a proxy pod whose container keeps dying with
+// the given termination message (what FallbackToLogsOnError copies from the
+// container's last log line) and is back in CrashLoopBackOff.
+func crashLoopingProxyPod(terminationMessage string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      AuthProxyName + "-abc123",
+			Namespace: testInfraNamespace,
+			Labels:    map[string]string{"app.kubernetes.io/name": AuthProxyName},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "kube-auth-proxy"}}},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "kube-auth-proxy",
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "CrashLoopBackOff",
+						Message: "back-off 5m0s restarting failed container",
+					},
+				},
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 1, Message: terminationMessage,
+					},
+				},
+			}},
+		},
+	}
+}
+
+// getConsumerPortalProxyReady reads the ConsumerPortalProxyReady condition from the default
+// AITenant; returns nil when absent.
+func getConsumerPortalProxyReady(t *testing.T, c client.Client) map[string]any {
+	t.Helper()
+	aitenant := tenant.NewAITenant()
+	if err := c.Get(context.Background(), types.NamespacedName{
+		Namespace: testAITenantNS, Name: tenant.DefaultAITenantName,
+	}, aitenant); err != nil {
+		t.Fatalf("get AITenant: %v", err)
+	}
+	conditions, _, _ := unstructured.NestedSlice(aitenant.Object, "status", "conditions")
+	for _, condition := range conditions {
+		if cm, ok := condition.(map[string]any); ok && cm["type"] == ConsumerPortalProxyReadyCondition {
+			return cm
+		}
+	}
+	return nil
+}
+
+// readyProxyPod returns a proxy pod that passes its readiness probe: the
+// normal steady state once the proxy rolls out.
+func readyProxyPod() *corev1.Pod {
+	pod := recoveredProxyPod()
+	pod.Name = AuthProxyName + "-ready"
+	return pod
+}
+
+func TestReconcileSetsConsumerPortalProxyReadyWhenProxyAvailable(t *testing.T) {
+	r, _ := newReconciler(t,
+		newMTC(tenant.DefaultAITenantName, testInfraNamespace),
+		newAITenant(aitenantOpts{issuer: testIssuer}),
+		newGateway(httpsListener(testHostname)),
+		adminCredentialsSecret(),
+		dashboardService(),
+		availableProxyDeployment(),
+		readyProxyPod(),
+	)
+
+	reconcileMTC(t, r)
+
+	condition := getConsumerPortalProxyReady(t, r.Client)
+	if condition == nil {
+		t.Fatal("ConsumerPortalProxyReady condition was not set on the AITenant")
+	}
+	if condition["status"] != "True" || condition["reason"] != "Available" {
+		t.Errorf("ConsumerPortalProxyReady = %v, want True/Available", condition)
+	}
+}
+
+func TestReconcileReportsCrashLoopDetailInConsumerPortalProxyReady(t *testing.T) {
+	// The termination message carries the proxy's log timestamp: it repeats
+	// on every restart and must be stripped so the condition message is
+	// stable across reconciles.
+	terminationMessage := "[2026-11-15T10:00:00Z] [oidc] unable to initialise provider: " +
+		"Get \"https://keycloak.example.com/realms/t/.well-known/openid-configuration\": " +
+		"x509: certificate signed by unknown authority"
+	r, _ := newReconciler(t,
+		newMTC(tenant.DefaultAITenantName, testInfraNamespace),
+		newAITenant(aitenantOpts{issuer: testIssuer}),
+		newGateway(httpsListener(testHostname)),
+		adminCredentialsSecret(),
+		dashboardService(),
+		managedProxyDeployment(),
+		crashLoopingProxyPod(terminationMessage),
+	)
+
+	reconcileMTC(t, r)
+
+	condition := getConsumerPortalProxyReady(t, r.Client)
+	if condition == nil {
+		t.Fatal("ConsumerPortalProxyReady condition was not set on the AITenant")
+	}
+	if condition["status"] != "False" || condition["reason"] != "CrashLoopBackOff" {
+		t.Errorf("ConsumerPortalProxyReady = %v, want False/CrashLoopBackOff", condition)
+	}
+	message, _ := condition["message"].(string)
+	if !strings.Contains(message, "certificate signed by unknown authority") {
+		t.Errorf("ConsumerPortalProxyReady message should carry the pod failure detail, got %q", message)
+	}
+	if strings.Contains(message, "2026-11-15") {
+		t.Errorf("ConsumerPortalProxyReady message must strip timestamps, got %q", message)
+	}
+}
+
+func TestConsumerPortalProxyReadyConditionIsStableAcrossReconciles(t *testing.T) {
+	terminationMessage := "[2026-11-15T10:00:00Z] provider init failed: x509: certificate signed by unknown authority"
+	r, _ := newReconciler(t,
+		newMTC(tenant.DefaultAITenantName, testInfraNamespace),
+		newAITenant(aitenantOpts{issuer: testIssuer}),
+		newGateway(httpsListener(testHostname)),
+		adminCredentialsSecret(),
+		dashboardService(),
+		managedProxyDeployment(),
+		crashLoopingProxyPod(terminationMessage),
+	)
+
+	reconcileMTC(t, r)
+	first := getConsumerPortalProxyReady(t, r.Client)
+	if first == nil {
+		t.Fatal("ConsumerPortalProxyReady condition was not set on the AITenant")
+	}
+	aitenant := tenant.NewAITenant()
+	if err := r.Client.Get(context.Background(), types.NamespacedName{
+		Namespace: testAITenantNS, Name: tenant.DefaultAITenantName,
+	}, aitenant); err != nil {
+		t.Fatalf("get AITenant: %v", err)
+	}
+	firstVersion := aitenant.GetResourceVersion()
+
+	// A second reconcile of the same steady state must not rewrite the
+	// condition at all (a volatile message would wake AITenant watchers on
+	// every resync): the resource version proves no status write happened.
+	reconcileMTC(t, r)
+	second := getConsumerPortalProxyReady(t, r.Client)
+	if second["lastTransitionTime"] != first["lastTransitionTime"] {
+		t.Errorf("lastTransitionTime changed on a steady state: %v -> %v",
+			first["lastTransitionTime"], second["lastTransitionTime"])
+	}
+	aitenant = tenant.NewAITenant()
+	if err := r.Client.Get(context.Background(), types.NamespacedName{
+		Namespace: testAITenantNS, Name: tenant.DefaultAITenantName,
+	}, aitenant); err != nil {
+		t.Fatalf("get AITenant: %v", err)
+	}
+	if aitenant.GetResourceVersion() != firstVersion {
+		t.Errorf("AITenant resource version changed on a steady state: %q -> %q (condition was rewritten)",
+			firstVersion, aitenant.GetResourceVersion())
+	}
+}
+
+func TestDisableRemovesConsumerPortalProxyReadyCondition(t *testing.T) {
+	mtc := newMTC(tenant.DefaultAITenantName, testInfraNamespace)
+	controllerutil.AddFinalizer(mtc, CleanupFinalizer)
+	aitenant := newAITenant(aitenantOpts{issuer: testIssuer, portalDisabled: true})
+	status, ok := aitenant.Object["status"].(map[string]any)
+	if !ok {
+		t.Fatalf("newAITenant status is not a map: %T", aitenant.Object["status"])
+	}
+	conditions, _ := status["conditions"].([]any)
+	status["conditions"] = append(conditions, map[string]any{
+		"type": ConsumerPortalProxyReadyCondition, "status": "False",
+		"reason": "CrashLoopBackOff", "message": "stale",
+	})
+	r, _ := newReconciler(t, mtc, aitenant, newGateway(httpsListener(testHostname)),
+		adminCredentialsSecret(), managedProxyDeployment())
+
+	reconcileMTC(t, r)
+
+	if condition := getConsumerPortalProxyReady(t, r.Client); condition != nil {
+		t.Errorf("ConsumerPortalProxyReady condition was not removed with the proxy, got %v", condition)
+	}
+}
+
+// TestReconcileReportsCrashLoopDuringStalledRollout covers the stalled
+// rolling update: the old replica keeps the Deployment Available while the
+// new pod (newest) crash-loops. The pod failure must be reported even though
+// Available is True.
+func TestReconcileReportsCrashLoopDuringStalledRollout(t *testing.T) {
+	r, _ := newReconciler(t,
+		newMTC(tenant.DefaultAITenantName, testInfraNamespace),
+		newAITenant(aitenantOpts{issuer: testIssuer}),
+		newGateway(httpsListener(testHostname)),
+		adminCredentialsSecret(),
+		dashboardService(),
+		availableProxyDeployment(),
+		crashLoopingProxyPod("[2026-11-19T18:34:57Z] error initialising provider: 404 from discovery"),
+	)
+
+	reconcileMTC(t, r)
+
+	condition := getConsumerPortalProxyReady(t, r.Client)
+	if condition == nil {
+		t.Fatal("ConsumerPortalProxyReady condition was not set on the AITenant")
+	}
+	if condition["status"] != "False" || condition["reason"] != "CrashLoopBackOff" {
+		t.Errorf("ConsumerPortalProxyReady = %v, want False/CrashLoopBackOff despite Available=True (stalled rollout)", condition)
+	}
+}
+
+// recoveredProxyPod returns a proxy pod whose container crashed earlier but
+// is running again: its lingering lastTerminationState must not be reported
+// as a current failure.
+func recoveredProxyPod() *corev1.Pod {
+	pod := crashLoopingProxyPod("[2026-11-19T18:34:57Z] error initialising provider")
+	pod.Name = AuthProxyName + "-recovered"
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{
+		Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()},
+	}
+	// Recovery is judged by pod readiness: the readiness probe passing is
+	// what distinguishes a recovered container from a crash-looping one
+	// briefly running during a restart attempt.
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.Conditions = []corev1.PodCondition{{
+		Type: corev1.PodReady, Status: corev1.ConditionTrue,
+	}}
+	return pod
+}
+
+func TestRecoveredProxyPodIsNotReportedAsFailed(t *testing.T) {
+	r, _ := newReconciler(t,
+		newMTC(tenant.DefaultAITenantName, testInfraNamespace),
+		newAITenant(aitenantOpts{issuer: testIssuer}),
+		newGateway(httpsListener(testHostname)),
+		adminCredentialsSecret(),
+		dashboardService(),
+		availableProxyDeployment(),
+		recoveredProxyPod(),
+	)
+
+	reconcileMTC(t, r)
+
+	condition := getConsumerPortalProxyReady(t, r.Client)
+	if condition == nil {
+		t.Fatal("ConsumerPortalProxyReady condition was not set on the AITenant")
+	}
+	if condition["status"] != "True" || condition["reason"] != "Available" {
+		t.Errorf("ConsumerPortalProxyReady = %v, want True/Available for a recovered pod", condition)
+	}
+}
+
+// TestReconcileUpdatesExistingConsumerPortalProxyReady covers the update path: the
+// condition already exists with an older reason and must be rewritten. This
+// guards against merge-patch bases built from a mutated backing array, which
+// turn updates into silent no-ops.
+func TestReconcileUpdatesExistingConsumerPortalProxyReady(t *testing.T) {
+	aitenant := newAITenant(aitenantOpts{issuer: testIssuer})
+	status, _ := aitenant.Object["status"].(map[string]any)
+	conditions, _ := status["conditions"].([]any)
+	status["conditions"] = append(conditions, map[string]any{
+		"type": ConsumerPortalProxyReadyCondition, "status": "False",
+		"reason": "ReplicaSetUpdated", "message": "old",
+	})
+	r, _ := newReconciler(t,
+		newMTC(tenant.DefaultAITenantName, testInfraNamespace),
+		aitenant,
+		newGateway(httpsListener(testHostname)),
+		adminCredentialsSecret(),
+		dashboardService(),
+		managedProxyDeployment(),
+		crashLoopingProxyPod("[2026-11-19T21:03:30Z] error initialising provider: x509 failure"),
+	)
+
+	reconcileMTC(t, r)
+
+	condition := getConsumerPortalProxyReady(t, r.Client)
+	if condition == nil {
+		t.Fatal("ConsumerPortalProxyReady condition was lost")
+	}
+	if condition["reason"] != "CrashLoopBackOff" {
+		t.Errorf("ConsumerPortalProxyReady reason = %v, want CrashLoopBackOff (update from ReplicaSetUpdated)", condition["reason"])
+	}
+	if message, _ := condition["message"].(string); !strings.Contains(message, "error initialising provider") {
+		t.Errorf("ConsumerPortalProxyReady message should carry the new detail, got %q", message)
+	}
+}
+
+// TestSetProxyConditionPreservesConcurrentForeignCondition verifies the
+// optimistic-lock contract: a foreign condition write (maas-controller's
+// OIDCReady) landing between this controller's read and its patch must
+// survive — the conflict triggers a retry with a fresh read instead of
+// silently reverting it.
+func TestSetProxyConditionPreservesConcurrentForeignCondition(t *testing.T) {
+	aitenant := newAITenant(aitenantOpts{issuer: testIssuer})
+	c, attempts := concurrentForeignWriterClient(t, aitenant)
+	r, _ := newReconciler(t, newMTC(tenant.DefaultAITenantName, testInfraNamespace))
+	r.Client = c
+
+	originalRV := liveResourceVersion(t, c, aitenant)
+	// The retry must publish the ConsumerPortalProxyReady condition without
+	// losing the injected OIDCReady.
+	if err := r.setProxyCondition(context.Background(), aitenant, "False", "CrashLoopBackOff",
+		proxyUnavailableMessage+": x509 failure", aitenant.GetGeneration()); err != nil {
+		t.Fatalf("setProxyCondition: %v", err)
+	}
+
+	assertOptimisticLockRetry(t, *attempts, originalRV)
+	types := conditionTypes(t, c, aitenant)
+	if !types["OIDCReady"] {
+		t.Error("the concurrent foreign OIDCReady condition was lost")
+	}
+	if !types[ConsumerPortalProxyReadyCondition] {
+		t.Error("the ConsumerPortalProxyReady condition was not written")
+	}
+}
+
+func TestRemoveProxyConditionPreservesConcurrentForeignCondition(t *testing.T) {
+	aitenant := newAITenant(aitenantOpts{issuer: testIssuer})
+	if err := unstructured.SetNestedSlice(aitenant.Object, []any{map[string]any{
+		"type": ConsumerPortalProxyReadyCondition, "status": "True", "reason": "Available",
+		"message": "consumer portal auth proxy is available", "lastTransitionTime": "2026-11-30T00:00:00Z",
+	}}, "status", "conditions"); err != nil {
+		t.Fatal(err)
+	}
+	c, attempts := concurrentForeignWriterClient(t, aitenant)
+	r, _ := newReconciler(t, newMTC(tenant.DefaultAITenantName, testInfraNamespace))
+	r.Client = c
+
+	originalRV := liveResourceVersion(t, c, aitenant)
+	if err := r.removeProxyCondition(context.Background(), aitenant); err != nil {
+		t.Fatalf("removeProxyCondition: %v", err)
+	}
+
+	assertOptimisticLockRetry(t, *attempts, originalRV)
+	types := conditionTypes(t, c, aitenant)
+	if !types["OIDCReady"] {
+		t.Error("the concurrent foreign OIDCReady condition was lost")
+	}
+	if types[ConsumerPortalProxyReadyCondition] {
+		t.Error("the ConsumerPortalProxyReady condition was not removed")
+	}
+}
+
+// statusPatchAttempt is one status patch the controller sent.
+type statusPatchAttempt struct {
+	data []byte
+	err  error
+}
+
+// concurrentForeignWriterClient builds a fake client holding aitenant that,
+// on the first status patch, first commits a foreign OIDCReady condition (as
+// maas-controller would between the controller's read and its patch) and
+// then forwards the now-stale patch unchanged. The patch conflicts only if
+// it carries the resourceVersion precondition (enforced as the API server
+// does, see conflictOnStaleResourceVersion), so the test fails on a plain
+// MergeFrom. Every attempt is recorded separately.
+//
+//nolint:ireturn // controller-runtime's fake client is only exposed as an interface.
+func concurrentForeignWriterClient(t *testing.T, aitenant *unstructured.Unstructured) (client.WithWatch, *[]statusPatchAttempt) {
+	t.Helper()
+	aitenantStatus := &unstructured.Unstructured{}
+	aitenantStatus.SetGroupVersionKind(tenant.AITenantGVK)
+	attempts := &[]statusPatchAttempt{}
+	injected := false
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme()).
+		WithObjects(aitenant.DeepCopy()).
+		WithStatusSubresource(aitenantStatus).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if subResourceName != "status" {
+					return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				}
+				data, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				if !injected {
+					injected = true
+					foreign := tenant.NewAITenant()
+					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), foreign); err != nil {
+						return err
+					}
+					conditions, _, _ := unstructured.NestedSlice(foreign.Object, "status", "conditions")
+					conditions = append(conditions, map[string]any{
+						"type": "OIDCReady", "status": "True", "reason": "Available",
+						"message": "foreign write", "lastTransitionTime": "2026-11-30T00:00:00Z",
+					})
+					if err := unstructured.SetNestedSlice(foreign.Object, conditions, "status", "conditions"); err != nil {
+						return err
+					}
+					if err := c.Status().Update(ctx, foreign); err != nil {
+						return err
+					}
+				}
+				// Enforce the resourceVersion precondition the way the API
+				// server does (the fake client does not for merge patches on
+				// the status subresource): a patch that names a stale
+				// resourceVersion conflicts; one without a precondition is
+				// applied unconditionally and clobbers the foreign write.
+				err = conflictOnStaleResourceVersion(ctx, c, obj, data)
+				if err == nil {
+					err = c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+				}
+				*attempts = append(*attempts, statusPatchAttempt{data: data, err: err})
+				return err
+			},
+		}).
+		Build()
+	return c, attempts
+}
+
+// conflictOnStaleResourceVersion returns a conflict when the merge patch
+// carries a metadata.resourceVersion that no longer matches the live object.
+func conflictOnStaleResourceVersion(ctx context.Context, c client.Client, obj client.Object, data []byte) error {
+	var precondition struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(data, &precondition); err != nil {
+		return err
+	}
+	if precondition.Metadata.ResourceVersion == "" {
+		return nil
+	}
+	live := tenant.NewAITenant()
+	if err := c.Get(ctx, client.ObjectKeyFromObject(obj), live); err != nil {
+		return err
+	}
+	if live.GetResourceVersion() != precondition.Metadata.ResourceVersion {
+		return apierrors.NewConflict(schema.GroupResource{Group: "maas.opendatahub.io", Resource: "aitenants"},
+			obj.GetName(), errors.New("the object has been modified"))
+	}
+	return nil
+}
+
+// assertOptimisticLockRetry verifies the first (stale) patch carried the
+// resourceVersion read before the foreign write and was rejected with a
+// conflict, and that the retry succeeded.
+func assertOptimisticLockRetry(t *testing.T, attempts []statusPatchAttempt, originalRV string) {
+	t.Helper()
+	if len(attempts) != 2 {
+		t.Fatalf("got %d status patch attempts, want 2 (a stale one that conflicts, then the retry)", len(attempts))
+	}
+	var first struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(attempts[0].data, &first); err != nil {
+		t.Fatalf("decode first patch: %v", err)
+	}
+	if first.Metadata.ResourceVersion != originalRV {
+		t.Fatalf("first patch resourceVersion = %q, want the pre-write %q (optimistic lock missing)",
+			first.Metadata.ResourceVersion, originalRV)
+	}
+	if !apierrors.IsConflict(attempts[0].err) {
+		t.Fatalf("stale patch error = %v, want a conflict", attempts[0].err)
+	}
+	if attempts[1].err != nil {
+		t.Fatalf("retry patch failed: %v", attempts[1].err)
+	}
+}
+
+func liveResourceVersion(t *testing.T, c client.Client, aitenant *unstructured.Unstructured) string {
+	t.Helper()
+	live := tenant.NewAITenant()
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(aitenant), live); err != nil {
+		t.Fatalf("get AITenant: %v", err)
+	}
+	return live.GetResourceVersion()
+}
+
+func conditionTypes(t *testing.T, c client.Client, aitenant *unstructured.Unstructured) map[string]bool {
+	t.Helper()
+	live := tenant.NewAITenant()
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(aitenant), live); err != nil {
+		t.Fatalf("get AITenant: %v", err)
+	}
+	conditions, _, _ := unstructured.NestedSlice(live.Object, "status", "conditions")
+	types := map[string]bool{}
+	for _, condition := range conditions {
+		if cm, ok := condition.(map[string]any); ok {
+			if typ, ok := cm["type"].(string); ok {
+				types[typ] = true
+			}
+		}
+	}
+	return types
+}
+
+// TestSetProxyConditionSkipsWriteOnGenerationMismatch verifies the
+// generation guard: an assessment based on a superseded generation is not
+// published — the generation change's own reconcile publishes a fresh one.
+func TestSetProxyConditionSkipsWriteOnGenerationMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		observed  int64
+		wantPatch bool
+	}{
+		{name: "snapshot one generation behind", observed: 41, wantPatch: false},
+		{name: "snapshot current (control)", observed: 42, wantPatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			aitenant := newAITenant(aitenantOpts{issuer: testIssuer})
+			aitenant.SetGeneration(42)
+			aitenantStatus := &unstructured.Unstructured{}
+			aitenantStatus.SetGroupVersionKind(tenant.AITenantGVK)
+			patches := 0
+			c := fake.NewClientBuilder().
+				WithScheme(testScheme()).
+				WithObjects(aitenant.DeepCopy()).
+				WithStatusSubresource(aitenantStatus).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						patches++
+						return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+					},
+				}).
+				Build()
+			live := tenant.NewAITenant()
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(aitenant), live); err != nil {
+				t.Fatalf("get AITenant: %v", err)
+			}
+			if live.GetGeneration() != 42 {
+				t.Fatalf("fixture live generation = %d, want 42", live.GetGeneration())
+			}
+			r, _ := newReconciler(t, newMTC(tenant.DefaultAITenantName, testInfraNamespace))
+			r.Client = c
+
+			if err := r.setProxyCondition(context.Background(), aitenant, "False", "CrashLoopBackOff",
+				proxyUnavailableMessage+": assessment", tc.observed); err != nil {
+				t.Fatalf("setProxyCondition: %v", err)
+			}
+			if got := patches > 0; got != tc.wantPatch {
+				t.Fatalf("status patches = %d, want patch=%v", patches, tc.wantPatch)
+			}
+			if conditionTypes(t, c, aitenant)[ConsumerPortalProxyReadyCondition] != tc.wantPatch {
+				t.Fatalf("condition presence does not match patch=%v", tc.wantPatch)
+			}
+		})
+	}
+}
+
+// TestDisableReleasesFinalizerWhenConditionRemovalFails verifies the
+// best-effort contract: a persistent status-patch failure during condition
+// removal must not block finalizer release, and the condition is retried on
+// the next disable-path reconcile.
+func TestDisableReleasesFinalizerWhenConditionRemovalFails(t *testing.T) {
+	mtc := newMTC(tenant.DefaultAITenantName, testInfraNamespace)
+	controllerutil.AddFinalizer(mtc, CleanupFinalizer)
+	aitenant := newAITenant(aitenantOpts{issuer: testIssuer})
+	status, _ := aitenant.Object["status"].(map[string]any)
+	conditions, _ := status["conditions"].([]any)
+	status["conditions"] = append(conditions, map[string]any{
+		"type": ConsumerPortalProxyReadyCondition, "status": "False",
+		"reason": "CrashLoopBackOff", "message": "stale",
+	})
+
+	r, _ := newReconciler(t, mtc, aitenant, managedProxyDeployment())
+	// Fail every AITenant status patch, and count the attempts so the test
+	// cannot pass vacuously if disable stops attempting the removal.
+	deniedPatches := 0
+	r.Client = fake.NewClientBuilder().
+		WithScheme(testScheme()).
+		WithObjects(mtc, aitenant, managedProxyDeployment()).
+		WithStatusSubresource(newAITenant(aitenantOpts{})).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if subResourceName == "status" && obj.GetObjectKind().GroupVersionKind().Kind == "AITenant" {
+					deniedPatches++
+					return apierrors.NewForbidden(schema.GroupResource{Group: "maas.opendatahub.io", Resource: "aitenants"}, obj.GetName(), errors.New("injected"))
+				}
+				return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	if err := r.disable(context.Background(), mtc, "", aitenant); err != nil {
+		t.Fatalf("disable returned an error despite best-effort condition removal: %v", err)
+	}
+	if deniedPatches == 0 {
+		t.Fatal("no AITenant status patch was attempted; the condition removal path was not exercised")
+	}
+	// Re-read from the client: the finalizer release must have persisted,
+	// not just mutated the in-memory object.
+	updatedMTC := tenant.NewMaasTenantConfig()
+	if err := r.Client.Get(context.Background(), client.ObjectKeyFromObject(mtc), updatedMTC); err != nil {
+		t.Fatalf("get MaasTenantConfig: %v", err)
+	}
+	if controllerutil.ContainsFinalizer(updatedMTC, CleanupFinalizer) {
+		t.Fatal("finalizer release was not persisted when condition removal failed")
 	}
 }
