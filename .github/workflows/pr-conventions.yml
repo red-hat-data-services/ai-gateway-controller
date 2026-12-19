@@ -42,8 +42,9 @@ jobs:
     timeout-minutes: 5
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'skip/dco') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check every commit carries Signed-off-by
@@ -67,8 +68,9 @@ jobs:
     timeout-minutes: 5
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'skip/pr-conventions') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Count added production lines

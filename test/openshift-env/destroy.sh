@@ -215,7 +215,7 @@ if "${OC[@]}" get securitycontextconstraints "xmp-istio-$OPENSHIFT_E2E_RUN_ID" -
       echo "Istio SCC cleanup failed" >>"$OUT/cleanup-errors.txt"
     fi
 fi
-for kind_name in "clusterrole/xmp-controller-role-$OPENSHIFT_E2E_RUN_ID" "clusterrolebinding/xmp-controller-$OPENSHIFT_E2E_RUN_ID"; do
+for kind_name in "clusterrole/xmp-controller-role-$OPENSHIFT_E2E_RUN_ID" "clusterrole/xmp-controller-ocp-role-$OPENSHIFT_E2E_RUN_ID" "clusterrolebinding/xmp-controller-$OPENSHIFT_E2E_RUN_ID" "clusterrolebinding/xmp-controller-ocp-$OPENSHIFT_E2E_RUN_ID"; do
   kind=${kind_name%%/*}; name=${kind_name#*/}
   if "${OC[@]}" get "$kind" "$name" -o json >"$STATE/destroy-$kind-$name.json" 2>/dev/null; then
     jq -e --arg run "$OPENSHIFT_E2E_RUN_ID" '.metadata.labels["external-model-praxis.opendatahub.io/run-id"] == $run' "$STATE/destroy-$kind-$name.json" >/dev/null || { echo "ownership check failed: $kind/$name" >&2; exit 1; }
@@ -305,7 +305,9 @@ fi
 for resource in \
   "securitycontextconstraints/xmp-istio-$OPENSHIFT_E2E_RUN_ID" \
   "clusterrole/xmp-controller-role-$OPENSHIFT_E2E_RUN_ID" \
-  "clusterrolebinding/xmp-controller-$OPENSHIFT_E2E_RUN_ID"; do
+  "clusterrole/xmp-controller-ocp-role-$OPENSHIFT_E2E_RUN_ID" \
+  "clusterrolebinding/xmp-controller-$OPENSHIFT_E2E_RUN_ID" \
+  "clusterrolebinding/xmp-controller-ocp-$OPENSHIFT_E2E_RUN_ID"; do
   if "${OC[@]}" get "$resource" >/dev/null 2>&1; then
     cleanup_failed=1
     echo "run-owned resource remains: $resource" >>"$OUT/cleanup-errors.txt"
