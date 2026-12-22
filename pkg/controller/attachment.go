@@ -739,21 +739,27 @@ func applyModelStatus(m *v1alpha1.ExternalModel, phase string, ready bool, reaso
 	if ready || len(m.Spec.GatewayRefs) > 1 || namesAttachmentRoute(m) {
 		m.Status.HTTPRouteName = routeName
 	}
-	setCondition(&m.Status.Conditions, conditionOverlayDistributed, boolStatus(ready), reason, message)
-	setCondition(&m.Status.Conditions, conditionReady, boolStatus(ready), reason, message)
+	setCondition(&m.Status.Conditions, m.Generation, conditionOverlayDistributed, boolStatus(ready), reason, message)
+	setCondition(&m.Status.Conditions, m.Generation, conditionReady, boolStatus(ready), reason, message)
 }
 
-// patchModelStatus patches the model status changed since old.
+// patchModelStatus patches the model status changed since old. The reply can
+// carry a spec edited since this pass read the model: m keeps the spec and
+// generation the pass evaluates, so a later write does not report its result
+// for the edited one.
 func (r *Reconciler) patchModelStatus(ctx context.Context, old, m *v1alpha1.ExternalModel) error {
 	if equality.Semantic.DeepEqual(old.Status, m.Status) {
 		return nil
 	}
-	if err := r.Status().Patch(ctx, m, client.MergeFrom(old)); err != nil {
+	patched := m.DeepCopy()
+	if err := r.Status().Patch(ctx, patched, client.MergeFrom(old)); err != nil {
 		if !apierrors.IsConflict(err) {
 			r.Log.Error(err, "update model status", "model", m.Name)
 		}
 		return fmt.Errorf("update model status %s/%s: %w", m.Namespace, m.Name, err)
 	}
+	patched.Spec, patched.Generation = m.Spec, m.Generation
+	*m = *patched
 	return nil
 }
 

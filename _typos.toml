@@ -9,3 +9,8 @@ extend-exclude = ["config/manifests/**", "deployment/**", "test/envtest/testdata
 [default]
 # "Noy" is a contributor name in the ADR stakeholder table, not a typo for "Not".
 extend-ignore-words-re = ["(?i)^noy$"]
+
+[default.extend-identifiers]
+# Azure Kubernetes Service (AKS), listed with EKS/GKE in the xKS overlays.
+# The typos dictionary wants "ASK", which is wrong here.
+AKS = "AKS"

@@ -18,6 +18,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	aigatewayv1alpha1 "github.com/opendatahub-io/ai-gateway-controller/api/aigateway/v1alpha1"
@@ -93,6 +94,12 @@ func withProviderModel(provider, targetModel string) externalModelOption {
 			Ref: inferencev1alpha1.ExternalProviderReference{Name: provider}, TargetModel: targetModel,
 			APIFormat: "openai-chat", Path: "/v1/chat/completions",
 		})
+	}
+}
+
+func withGatewayRef(name string) externalModelOption {
+	return func(model *inferencev1alpha1.ExternalModel) {
+		model.Spec.GatewayRefs = append(model.Spec.GatewayRefs, inferencev1alpha1.NamespacedObjectReference{Name: name, Namespace: gatewayNamespace})
 	}
 }
 
@@ -219,7 +226,7 @@ func awaitModelPublished(t *testing.T, c client.Client, model *inferencev1alpha1
 		require.NoError(collect, c.Get(t.Context(), client.ObjectKeyFromObject(model), &actual))
 		require.Contains(collect, actual.Finalizers, externalModelFinalizer)
 		require.Equal(collect, model.Generation, actual.Status.ObservedGeneration)
-		require.True(collect, apimeta.IsStatusConditionTrue(actual.Status.Conditions, "Ready"), "%+v", actual.Status.Conditions)
+		requireModelReason(collect, &actual, "Reconciled", model.Generation)
 		var overlay corev1.ConfigMap
 		require.NoError(collect, c.Get(t.Context(), client.ObjectKey{Namespace: model.Namespace, Name: publisher.DefaultName}, &overlay))
 		var published envelope.Envelope
@@ -250,6 +257,40 @@ func awaitModelPublished(t *testing.T, c client.Client, model *inferencev1alpha1
 	return routeName
 }
 
+// awaitModelReason waits until model reports reason for its current generation.
+func awaitModelReason(t *testing.T, c client.Client, model *inferencev1alpha1.ExternalModel, reason string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		var actual inferencev1alpha1.ExternalModel
+		require.NoError(collect, c.Get(t.Context(), client.ObjectKeyFromObject(model), &actual))
+		requireModelReason(collect, &actual, reason, model.Generation)
+	}, eventuallyTimeout, pollInterval, "the model must report %s for generation %d", reason, model.Generation)
+}
+
+// requireModelReason checks that the model's top-level conditions and its
+// result for each gatewayRef report reason for generation: True for Reconciled,
+// False for any other.
+func requireModelReason(collect *assert.CollectT, model *inferencev1alpha1.ExternalModel, reason string, generation int64) {
+	requireCondition(collect, model.Status.Conditions, "Ready", reason, generation)
+	requireCondition(collect, model.Status.Conditions, "OverlayDistributed", reason, generation)
+	require.Len(collect, model.Status.Gateways, len(model.Spec.GatewayRefs))
+	for _, gateway := range model.Status.Gateways {
+		requireCondition(collect, gateway.Conditions, "Ready", reason, generation)
+	}
+}
+
+func requireCondition(collect *assert.CollectT, conditions []metav1.Condition, typ, reason string, generation int64) {
+	status := metav1.ConditionFalse
+	if reason == "Reconciled" {
+		status = metav1.ConditionTrue
+	}
+	condition := apimeta.FindStatusCondition(conditions, typ)
+	require.NotNil(collect, condition, "%s is missing", typ)
+	require.Equal(collect, reason, condition.Reason, condition.Message)
+	require.Equal(collect, status, condition.Status, "%s status", typ)
+	require.Equal(collect, generation, condition.ObservedGeneration, "%s observedGeneration", typ)
+}
+
 // awaitModelFailed waits until model reports Failed with reason and names no
 // HTTPRoute.
 func awaitModelFailed(t *testing.T, c client.Client, model *inferencev1alpha1.ExternalModel, reason string) {
@@ -258,11 +299,28 @@ func awaitModelFailed(t *testing.T, c client.Client, model *inferencev1alpha1.Ex
 		var actual inferencev1alpha1.ExternalModel
 		require.NoError(collect, c.Get(t.Context(), client.ObjectKeyFromObject(model), &actual))
 		require.Equal(collect, "Failed", actual.Status.Phase)
-		ready := apimeta.FindStatusCondition(actual.Status.Conditions, "Ready")
-		require.NotNil(collect, ready)
-		require.Equal(collect, reason, ready.Reason, ready.Message)
+		requireModelReason(collect, &actual, reason, model.Generation)
 		require.Empty(collect, actual.Status.HTTPRouteName)
 	}, eventuallyTimeout, pollInterval, "the model must report %s", reason)
+}
+
+// requireStableModelVersion checks for writes during a second of idle time,
+// starting with the version the caller just read.
+func requireStableModelVersion(t *testing.T, c client.Client, model *inferencev1alpha1.ExternalModel) {
+	t.Helper()
+	key := client.ObjectKeyFromObject(model)
+	versions := map[string]bool{model.ResourceVersion: true}
+	start := time.Now()
+	err := wait.PollUntilContextCancel(t.Context(), pollInterval, false, func(ctx context.Context) (bool, error) {
+		var current inferencev1alpha1.ExternalModel
+		if err := c.Get(ctx, key, &current); err != nil {
+			return false, err
+		}
+		versions[current.ResourceVersion] = true
+		return time.Since(start) >= time.Second, nil
+	})
+	require.NoError(t, err)
+	require.Len(t, versions, 1, "observed %d versions of %s without any input change", len(versions), key)
 }
 
 // awaitGuardrailEnforced accepts one guardrail, attaches it through a
@@ -377,10 +435,7 @@ func awaitModelTenantNotReady(t *testing.T, c client.Client, model *inferencev1a
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		var actual inferencev1alpha1.ExternalModel
 		require.NoError(collect, c.Get(t.Context(), client.ObjectKeyFromObject(model), &actual))
-		ready := apimeta.FindStatusCondition(actual.Status.Conditions, "Ready")
-		require.NotNil(collect, ready)
-		require.Equal(collect, metav1.ConditionFalse, ready.Status)
-		require.Equal(collect, "TenantNotReady", ready.Reason, ready.Message)
+		requireModelReason(collect, &actual, "TenantNotReady", model.Generation)
 		key := client.ObjectKey{Namespace: model.Namespace, Name: publisher.DefaultName}
 		require.NoError(collect, c.Get(t.Context(), key, &corev1.ConfigMap{}), "routing overlay removed")
 		route := &unstructured.Unstructured{}

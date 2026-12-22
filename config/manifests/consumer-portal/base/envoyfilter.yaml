@@ -16,11 +16,9 @@ metadata:
     app.kubernetes.io/name: maas-consumer-portal
     app.kubernetes.io/part-of: maas-consumer-portal
 spec:
-  # Same priority as the payload-processing and external-model filters: these
-  # are MERGE patches on routes the other filters do not touch, so ordering
-  # relative to them does not matter, but staying positive keeps them after
-  # Kuadrant's default-priority (0) EnvoyFilter.
-  priority: 10
+  # Keep the portal's independent route merges at a distinct priority
+  # after the ExternalModel route overrides (20) on the default gateway.
+  priority: 25
   workloadSelector:
     labels:
       gateway.networking.k8s.io/gateway-name: CONSUMER_PORTAL_GATEWAY_NAME
