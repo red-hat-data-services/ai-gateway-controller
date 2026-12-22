@@ -1,0 +1,12 @@
+# OpenDataHub CA bootstrap chain, as a test fixture for kind/CI validation
+# of the xKS overlay (mirrors kserve's odh-test/cert-manager). The CA
+# Certificate lives in the cert-manager namespace, so this is its own
+# kustomization root, applied separately from the deploy overlays; on real
+# installations the operator, Helm chart, or installer provides the issuer.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - selfsigned-issuer.yaml
+  - ca-certificate.yaml
+  - ca-issuer.yaml

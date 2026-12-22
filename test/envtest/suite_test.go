@@ -50,7 +50,7 @@ const (
 // the returned admin client to act as users and as the external MaaS controller.
 //
 //nolint:ireturn // controller-runtime exposes clients through client.Client.
-func startControlPlane(t *testing.T) client.Client {
+func startControlPlane(t *testing.T, configure ...func(*controller.Reconciler)) client.Client {
 	t.Helper()
 	return startEnvironment(t, func(mgr ctrl.Manager) {
 		tenantController := &tenant.Reconciler{
@@ -71,6 +71,9 @@ func startControlPlane(t *testing.T) client.Client {
 			GatewayNamespace: "openshift-ingress",
 			Network:          "external-model",
 			Log:              mgr.GetLogger().WithName("external-model"),
+		}
+		for _, apply := range configure {
+			apply(modelController)
 		}
 		require.NoError(t, modelController.SetupWithManager(mgr))
 		guardrailController := &guardrail.Reconciler{

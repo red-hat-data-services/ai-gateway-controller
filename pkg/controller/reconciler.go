@@ -49,7 +49,6 @@ const (
 	reasonReconciled              = "Reconciled"
 	reasonValidated               = "Validated"
 	reasonReconcileFailed         = "ReconcileFailed"
-	reasonNotPraxis               = "NotPraxisTenant"
 	reasonTenantNotReady          = "TenantNotReady"
 	reasonNoRoutes                = "NoRoutes"
 	reasonProviderNotReady        = "ProviderNotReady"
@@ -1359,6 +1358,8 @@ func (r *Reconciler) handleModelLifecycle(ctx context.Context, model *v1alpha1.E
 		if err := r.Patch(ctx, model, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return true, fmt.Errorf("add ExternalModel cleanup finalizer: %w", err)
 		}
+		// As in patchModelStatus: the pass reports what it read.
+		model.Spec, model.Generation = base.Spec, base.Generation
 	}
 	if model.DeletionTimestamp.IsZero() {
 		return false, nil
@@ -2117,7 +2118,7 @@ func (r *Reconciler) checkedProvider(ctx context.Context, provider *v1alpha1.Ext
 	}
 	if err != nil {
 		checked.Status.Phase = providerPhaseFailed
-		setCondition(&checked.Status.Conditions, conditionReady, metav1.ConditionFalse, reasonReconcileFailed, err.Error())
+		setCondition(&checked.Status.Conditions, checked.Generation, conditionReady, metav1.ConditionFalse, reasonReconcileFailed, err.Error())
 	}
 	return checked, nil
 }
@@ -2317,22 +2318,26 @@ func explicitlyWeightDisabledModels(set *resolver.ResolvedRouteSet) map[string]b
 	return disabled
 }
 
-// validateModelRouteSet reports the models excludeUnsupportedModelSelection
-// rejects and returns the set without them, with the current model's own
-// rejection. The caller publishes that set even when the current model is
-// rejected, so its earlier route and candidate are withdrawn as for any other
-// rejected model.
+// validateModelRouteSet returns the filtered set and the current model's
+// rejection. It also reports rejections for siblings without gatewayRefs.
+// The caller publishes the set even when the current model is rejected,
+// so its earlier route and candidate are withdrawn.
 func (r *Reconciler) validateModelRouteSet(ctx context.Context, set *resolver.ResolvedRouteSet,
 	owners map[string]*v1alpha1.ExternalModel, current *v1alpha1.ExternalModel, report modelStatusReporter) (*resolver.ResolvedRouteSet, error, error) {
 	valid, rejected := excludeUnsupportedModelSelection(set)
 	for name, rejection := range rejected {
-		if owner := owners[name[strings.LastIndexByte(name, '/')+1:]]; owner != nil {
-			if owner.Namespace == current.Namespace && owner.Name == current.Name {
-				continue
-			}
-			if err := r.updateModelStatus(ctx, owner, false, rejectionReason(rejection), rejection.Error(), nil); err != nil {
-				return nil, nil, err
-			}
+		owner := owners[name[strings.LastIndexByte(name, '/')+1:]]
+		if owner == nil || (owner.Namespace == current.Namespace && owner.Name == current.Name) {
+			continue
+		}
+		// Only the attached model's own reconcile can report the first failing
+		// gateway together with status.gateways. A bare rejection here would
+		// overwrite that result and trigger another status update.
+		if len(owner.Spec.GatewayRefs) > 0 {
+			continue
+		}
+		if err := r.updateModelStatus(ctx, owner, false, rejectionReason(rejection), rejection.Error(), nil); err != nil {
+			return nil, nil, err
 		}
 	}
 	rejection := rejected[current.Namespace+"/"+current.Name]
@@ -2738,7 +2743,7 @@ func (r *Reconciler) updateProviderStatus(ctx context.Context, p *v1alpha1.Exter
 	old := p.DeepCopy()
 	p.Status.ObservedGeneration = p.Generation
 	p.Status.Phase = phase
-	setCondition(&p.Status.Conditions, conditionReady, boolStatus(phase == resolver.PhaseReady), reason, message)
+	setCondition(&p.Status.Conditions, p.Generation, conditionReady, boolStatus(phase == resolver.PhaseReady), reason, message)
 	if equality.Semantic.DeepEqual(old.Status, p.Status) {
 		return nil
 	}
@@ -2764,33 +2769,24 @@ func (r *Reconciler) updateModelStatus(ctx context.Context, m *v1alpha1.External
 		if env != nil {
 			m.Status.OverlayDigest = env.Revision.Value
 			m.Status.OverlayGeneration = env.Provenance.SourceGeneration
-			setCondition(&m.Status.Conditions, conditionOverlayDistributed, metav1.ConditionTrue, reasonReconciled, message)
+			setCondition(&m.Status.Conditions, m.Generation, conditionOverlayDistributed, metav1.ConditionTrue, reasonReconciled, message)
 		}
 	} else {
 		m.Status.Phase = modelPhaseFailed
 		if waitingReason(reason) {
 			m.Status.Phase = modelPhasePending
 		}
-		setCondition(&m.Status.Conditions, conditionOverlayDistributed, metav1.ConditionFalse, reason, message)
+		setCondition(&m.Status.Conditions, m.Generation, conditionOverlayDistributed, metav1.ConditionFalse, reason, message)
 		if r.staleRouteName(ctx, m) {
 			m.Status.HTTPRouteName = ""
 		}
 	}
-	setCondition(&m.Status.Conditions, conditionReady, boolStatus(ready), reason, message)
-	if equality.Semantic.DeepEqual(old.Status, m.Status) {
-		return nil
-	}
-	if err := r.Status().Patch(ctx, m, client.MergeFrom(old)); err != nil {
-		if !apierrors.IsConflict(err) {
-			r.Log.Error(err, "update model status", "model", m.Name)
-		}
-		return fmt.Errorf("update model status %s/%s: %w", m.Namespace, m.Name, err)
-	}
-	return nil
+	setCondition(&m.Status.Conditions, m.Generation, conditionReady, boolStatus(ready), reason, message)
+	return r.patchModelStatus(ctx, old, m)
 }
 
-func setCondition(conditions *[]metav1.Condition, typ string, status metav1.ConditionStatus, reason, message string) {
-	apiMeta.SetStatusCondition(conditions, metav1.Condition{Type: typ, Status: status, Reason: reason, Message: message})
+func setCondition(conditions *[]metav1.Condition, generation int64, typ string, status metav1.ConditionStatus, reason, message string) {
+	apiMeta.SetStatusCondition(conditions, metav1.Condition{Type: typ, Status: status, Reason: reason, Message: message, ObservedGeneration: generation})
 }
 
 func boolStatus(ready bool) metav1.ConditionStatus {

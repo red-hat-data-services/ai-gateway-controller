@@ -39,6 +39,14 @@ API server, including on failure. The current kubeconfig is never used.
   Both paths require the shipped permission to patch model finalizers.
 - When that tenant's AITenant starts terminating, the published model reports
   `TenantNotReady` and keeps its route and overlay.
+- `TestExternalModelConditions` pins these reasons of the ExternalModel
+  conditions, top-level and per Gateway, each with the generation it describes:
+  `Reconciled`, `AttachmentPending`, `ExtProcNotReady`, `TenantNotReady`,
+  `TenantNotSteady`, `TenantNotPraxis` and `AmbiguousTenant`; and, also after a
+  spec edit that leaves the outcome as it was, `APITranslationDisabled`,
+  `GatewayNotManaged`, `InvalidProviderRef`, `ModelNameConflict`, `NoRoutes`,
+  `ProviderNotReady`, `RefNotPermitted`, `TooManyProviders` and, top-level only,
+  `TenantNotResolved`.
 - Setting or removing `maas.opendatahub.io/experimental-extproc-max-requests`
   on an existing Praxis tenant's MaasTenantConfig changes the ExtProc
   circuit-breaker `max_requests` in its gateway EnvoyFilter within the wait

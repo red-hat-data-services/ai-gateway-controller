@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/go-logr/logr v1.4.4
-	github.com/go-openapi/testify/v2 v2.8.1
+	github.com/go-openapi/testify/v2 v2.8.2
 	github.com/google/cel-go v0.29.2
 	github.com/gowebpki/jcs v1.0.2
 	github.com/open-policy-agent/opa v1.23.0

@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3409,6 +3410,163 @@ func TestStatusWriteErrorsAreReturned(t *testing.T) {
 				t.Fatalf("status update returned nil for %v", injected)
 			}
 		})
+	}
+}
+
+// A spec edit that leaves the outcome unchanged must still move the conditions
+// to the new generation, or they read as stale.
+func TestModelConditionsFollowTheGeneration(t *testing.T) {
+	for name, tc := range map[string]struct {
+		conditions int
+		report     func(*Reconciler, *v1alpha1.ExternalModel, *v1alpha1.ExternalProvider) error
+	}{
+		"ready home model": {2, func(r *Reconciler, model *v1alpha1.ExternalModel, _ *v1alpha1.ExternalProvider) error {
+			return r.updateModelStatus(t.Context(), model, true, reasonReconciled, "distributed", &envelope.Envelope{})
+		}},
+		"failed home model": {2, func(r *Reconciler, model *v1alpha1.ExternalModel, _ *v1alpha1.ExternalProvider) error {
+			return r.updateModelStatus(t.Context(), model, false, reasonNoRoutes, "no routes", nil)
+		}},
+		"attached model and its Gateway": {3, func(r *Reconciler, model *v1alpha1.ExternalModel, _ *v1alpha1.ExternalProvider) error {
+			return r.writeAttachedStatus(t.Context(), model, []attachmentResult{{gateway: gatewayB, ready: true, reason: reasonReconciled}})
+		}},
+		"provider": {1, func(r *Reconciler, _ *v1alpha1.ExternalModel, provider *v1alpha1.ExternalProvider) error {
+			return r.updateProviderStatus(t.Context(), provider, resolver.PhaseReady, reasonReconciled, "ready")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := attachmentModel("chat", "team", "", time.Unix(100, 0))
+			provider, _ := attachmentProvider("team")
+			r := controllerTestClient(t, model, provider)
+			for _, generation := range []int64{1, 2} {
+				// The fake client does not count spec edits.
+				model.Generation, provider.Generation = generation, generation
+				if err := tc.report(r, model, provider); err != nil {
+					t.Fatal(err)
+				}
+				model = getModel(t, r, model)
+				if err := r.Get(t.Context(), client.ObjectKeyFromObject(provider), provider); err != nil {
+					t.Fatal(err)
+				}
+				conditions := slices.Concat(model.Status.Conditions, provider.Status.Conditions)
+				for _, gateway := range model.Status.Gateways {
+					conditions = append(conditions, gateway.Conditions...)
+				}
+				if len(conditions) != tc.conditions {
+					t.Fatalf("conditions at generation %d = %+v, want %d", generation, conditions, tc.conditions)
+				}
+				for _, condition := range conditions {
+					if condition.ObservedGeneration != generation {
+						t.Errorf("%s at generation %d = %+v, want its observedGeneration to match", condition.Type, generation, condition)
+					}
+				}
+			}
+		})
+	}
+}
+
+func interceptClient(t *testing.T, r *Reconciler, funcs interceptor.Funcs) {
+	t.Helper()
+	inner, ok := r.Client.(client.WithWatch)
+	if !ok {
+		t.Fatalf("client %T cannot be intercepted", r.Client)
+	}
+	r.Client = interceptor.NewClient(inner, funcs)
+}
+
+// editBeforeStatusPatch changes the stored model just before the next status
+// patch, as a user or another controller can while a pass runs.
+func editBeforeStatusPatch(t *testing.T, r *Reconciler, model *v1alpha1.ExternalModel, edit func(*v1alpha1.ExternalModel)) {
+	t.Helper()
+	var once sync.Once
+	interceptClient(t, r, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			once.Do(func() {
+				var live v1alpha1.ExternalModel
+				if err := c.Get(ctx, client.ObjectKeyFromObject(model), &live); err != nil {
+					t.Error(err)
+					return
+				}
+				edit(&live)
+				if err := c.Update(ctx, &live); err != nil {
+					t.Error(err)
+				}
+			})
+			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+}
+
+// A pass that reports a rejection writes status twice. A spec edit before the
+// first write was not evaluated, so the second must not claim it was.
+func TestVerdictKeepsTheGenerationOfItsPass(t *testing.T) {
+	r, sibling := reconcilerFixture(t)
+	if _, err := r.ReconcileProvider(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Namespace: "tenant-a", Name: "provider"}}); err != nil {
+		t.Fatal(err)
+	}
+	model := &v1alpha1.ExternalModel{
+		ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("m", 64), Namespace: "tenant-a", UID: "long-uid", Generation: 1},
+		Spec:       *sibling.Spec.DeepCopy(),
+	}
+	model.Spec.ExternalProviderRefs[0].TargetModel = model.Name
+	if err := r.Create(t.Context(), model); err != nil {
+		t.Fatal(err)
+	}
+	editBeforeStatusPatch(t, r, model, func(live *v1alpha1.ExternalModel) {
+		live.Generation = 2
+		live.Spec.ExternalProviderRefs[0].Path = "/v2/chat/completions"
+	})
+	for _, want := range []int64{1, 2} {
+		if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(model)}); err != nil && !errors.Is(err, errInvalidModelName) {
+			t.Fatal(err)
+		}
+		got := getModel(t, r, model)
+		ready := apiMeta.FindStatusCondition(got.Status.Conditions, conditionReady)
+		if got.Generation != 2 || got.Status.ObservedGeneration != want || ready == nil || ready.Reason != reasonInvalidName || ready.ObservedGeneration != want {
+			t.Fatalf("generation %d has status %+v, want the verdict for generation %d", got.Generation, got.Status, want)
+		}
+	}
+}
+
+// Removing the last gatewayRef makes a pass write status and then add its
+// finalizer. Both replies can carry a spec edited before that write, which the
+// informer does not list yet: the pass must report the spec it evaluated, and
+// keep a finalizer added with the edit.
+func TestFinalizerPatchAfterAStatusWriteKeepsThePass(t *testing.T) {
+	const foreign = "example.com/hold"
+	r, model := reconcilerFixture(t)
+	model.Generation = 1
+	if err := r.Update(t.Context(), model); err != nil {
+		t.Fatal(err)
+	}
+	model.Status.Gateways = []v1alpha1.ExternalModelGatewayStatus{{NamespacedObjectReference: gatewayB}}
+	if err := r.Status().Update(t.Context(), model); err != nil {
+		t.Fatal(err)
+	}
+	editBeforeStatusPatch(t, r, model, func(live *v1alpha1.ExternalModel) {
+		controllerutil.AddFinalizer(live, foreign)
+		live.Generation = 2
+		live.Spec.GatewayRefs = []v1alpha1.NamespacedObjectReference{{Name: r.GatewayName, Namespace: r.GatewayNamespace}, gatewayB}
+	})
+	interceptClient(t, r, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			err := c.List(ctx, list, opts...)
+			if models, ok := list.(*v1alpha1.ExternalModelList); ok {
+				for i := range models.Items {
+					models.Items[i].Spec, models.Items[i].Generation = model.Spec, model.Generation
+				}
+			}
+			return err
+		},
+	})
+	reconcileModel(t, r, model)
+	got := getModel(t, r, model)
+	if !slices.Contains(got.Finalizers, foreign) || !slices.Contains(got.Finalizers, externalModelFinalizer) {
+		t.Errorf("finalizers = %v, want both %s and %s", got.Finalizers, foreign, externalModelFinalizer)
+	}
+	// Only a model with one attachment names its route.
+	ready := apiMeta.FindStatusCondition(got.Status.Conditions, conditionReady)
+	if ready == nil || ready.Status != metav1.ConditionTrue || ready.ObservedGeneration != 1 || got.Status.ObservedGeneration != 1 || got.Status.HTTPRouteName != modelRouteName(model.Name) {
+		t.Errorf("status = %+v, want Ready for generation 1 and its one route", got.Status)
 	}
 }
 

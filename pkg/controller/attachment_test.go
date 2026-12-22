@@ -421,6 +421,31 @@ func TestUnsupportedAttachmentDoesNotBlockOtherAttachments(t *testing.T) {
 	}
 }
 
+func TestSiblingPreservesFirstFailingGateway(t *testing.T) {
+	provider, secret := attachmentProvider("tenant-b")
+	healthy := attachmentModel("healthy", "tenant-b", "healthy", time.Unix(100, 0))
+	// The first gateway is unmanaged. The home gateway rejects the repeated provider.
+	model := attachmentModel("rejected", "tenant-b", "rejected", time.Unix(200, 0), gatewayC, gatewayB)
+	model.Spec.ExternalProviderRefs = append(model.Spec.ExternalProviderRefs, model.Spec.ExternalProviderRefs[0])
+	objects := []client.Object{provider, secret, healthy, model}
+	objects = append(objects, attachmentTenantObjects("tenant-b", "tenant-b", gatewayB, "praxis")...)
+	r := attachmentReconciler(t, objects...)
+
+	if _, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(model)}); !errors.Is(err, resolver.ErrInvalidProviderRef) {
+		t.Fatalf("reconcile rejected model = %v, want InvalidProviderRef", err)
+	}
+	got := getModel(t, r, model)
+	home := gatewayResult(t, got, gatewayB)
+	if ready := apiMeta.FindStatusCondition(home.Conditions, conditionReady); ready == nil || ready.Reason != reasonInvalidProviderRef {
+		t.Fatalf("home gateway did not reject the repeated provider: %#v", home)
+	}
+
+	reconcileModel(t, r, healthy)
+	if reason := readyReason(getModel(t, r, model)); reason != reasonGatewayNotManaged {
+		t.Fatalf("after sibling reconcile, Ready reason = %q, want first gateway's %q", reason, reasonGatewayNotManaged)
+	}
+}
+
 func TestModelNameConflictKeepsTenantModelThenOldest(t *testing.T) {
 	tenantProvider, tenantSecret := attachmentProvider("tenant-b")
 	ownModel := attachmentModel("own", "tenant-b", "chat-model", time.Unix(300, 0))
