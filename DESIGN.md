@@ -68,7 +68,9 @@ Readiness-driven final-provider withdrawal remains tracked in issue #106.
 The controller stages provider withdrawal for tenant-local and Gateway-attached
 models: the reduced overlay must be observed by the serving ExtProc revision,
 then the request-drain interval must elapse before old routes, credentials, and
-transports are removed. Deleting an `ExternalProvider` whose transport is used
+transports are removed. The interval is shorter than the route timeout: removing
+them restarts the tenant's ExtProc, which ends requests that still run then.
+Deleting an `ExternalProvider` whose transport is used
 by published candidates or applied routes is blocked with `Pending` /
 `ProviderInUse`; a spec-only reference from an unserved model does not block
 deletion. Update or delete the serving model to begin safe withdrawal. This

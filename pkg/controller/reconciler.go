@@ -2950,7 +2950,7 @@ func modelHTTPRouteSet(routes []resolver.Route, ns, gateway, gatewayNS string) u
 			}},
 			"backendRefs": []any{map[string]any{"name": service, "port": providerPort(candidate)}},
 			"filters":     []any{providerURLRewrite(providerEndpointForRoute(candidate)), removeInternalRoutingHeaders()},
-			"timeouts":    map[string]any{"request": fmt.Sprintf("%ds", withdrawalRequestTimeoutSeconds)},
+			"timeouts":    map[string]any{"request": fmt.Sprintf("%ds", providerRouteTimeoutSeconds)},
 		})
 		// Body-routed requests enter on a model header rather than the
 		// canonical path. When translation is enabled, the selected profile can
@@ -2974,14 +2974,14 @@ func modelHTTPRouteSet(routes []resolver.Route, ns, gateway, gatewayNS string) u
 			"matches":     bodyMatches,
 			"backendRefs": []any{map[string]any{"name": service, "port": providerPort(candidate)}},
 			"filters":     []any{providerHostnameRewrite(providerEndpointForRoute(candidate)), removeInternalRoutingHeaders()},
-			"timeouts":    map[string]any{"request": fmt.Sprintf("%ds", withdrawalRequestTimeoutSeconds)},
+			"timeouts":    map[string]any{"request": fmt.Sprintf("%ds", providerRouteTimeoutSeconds)},
 		})
 	}
 	sinkName := providerSelectionSinkName(route.Model)
 	rules = append(rules, map[string]any{
 		"matches":     []any{map[string]any{"path": map[string]any{"type": "PathPrefix", "value": path}}},
 		"backendRefs": []any{map[string]any{"name": sinkName, "port": int64(443)}},
-		"timeouts":    map[string]any{"request": fmt.Sprintf("%ds", withdrawalRequestTimeoutSeconds)},
+		"timeouts":    map[string]any{"request": fmt.Sprintf("%ds", providerRouteTimeoutSeconds)},
 	})
 	// Keep the body-routing rule for requests whose path is not the canonical
 	// model path. The post-auth ExtProc selection header is authoritative for
@@ -2990,7 +2990,7 @@ func modelHTTPRouteSet(routes []resolver.Route, ns, gateway, gatewayNS string) u
 	rules = append(rules, map[string]any{
 		"matches":     []any{map[string]any{"headers": []any{map[string]any{"name": "X-Gateway-Model-Name", "type": "Exact", "value": route.ClientName}}}},
 		"backendRefs": []any{map[string]any{"name": sinkName, "port": int64(443)}},
-		"timeouts":    map[string]any{"request": fmt.Sprintf("%ds", withdrawalRequestTimeoutSeconds)},
+		"timeouts":    map[string]any{"request": fmt.Sprintf("%ds", providerRouteTimeoutSeconds)},
 	})
 	metadata := labelledMetadata(modelRouteName(route.Model), ns, "inference.opendatahub.io/external-model", route.Model)
 	localProfiles := make([]resolver.Route, 0, len(routes))

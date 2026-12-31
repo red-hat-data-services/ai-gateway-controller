@@ -42,8 +42,13 @@ import (
 )
 
 const (
-	withdrawalDrainAnnotation       = "inference.opendatahub.io/provider-withdrawal-drain"
-	withdrawalRequestTimeoutSeconds = 300
+	withdrawalDrainAnnotation = "inference.opendatahub.io/provider-withdrawal-drain"
+	// providerRouteTimeoutSeconds bounds a request to an external model. Long
+	// completions and agent runs take more than a few minutes.
+	providerRouteTimeoutSeconds = 1800
+	// withdrawalDrainSeconds is independent of the route timeout. Pruning
+	// restarts the tenant's ExtProc, which ends requests that still run then.
+	withdrawalDrainSeconds          = 300
 	withdrawalDrainSafetyMarginSecs = 10
 	extprocConfigHashAnnotation     = "ai-gateway-controller.opendatahub.io/extproc-config-sha256"
 	externalModelExtProcContainer   = "payload-processing"
@@ -60,11 +65,10 @@ var extprocServingRevisionPattern = regexp.MustCompile(`(?:^|\s)accepted_revisio
 var terminalEscapePattern = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
 
 var (
-	// Each generated provider route has a 300 second request timeout. Keep the
-	// withdrawn backend available for that full interval after the last old
+	// Keep the withdrawn backend available for this interval after the last old
 	// ExtProc endpoint disappears, plus a margin for reconciliation and clock
-	// skew, so an already selected upstream request can finish before pruning.
-	withdrawalDrainDuration   = time.Duration(withdrawalRequestTimeoutSeconds+withdrawalDrainSafetyMarginSecs) * time.Second
+	// skew, so a request that selected it but isn't routed yet can still reach it.
+	withdrawalDrainDuration   = time.Duration(withdrawalDrainSeconds+withdrawalDrainSafetyMarginSecs) * time.Second
 	withdrawalRequeueInterval = 5 * time.Second
 )
 

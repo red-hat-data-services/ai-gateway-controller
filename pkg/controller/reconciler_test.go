@@ -767,6 +767,27 @@ func TestModelHTTPRouteHasOneTrustedRulePerProviderBeforeFallback(t *testing.T) 
 	}
 }
 
+// Raising the route timeout must not slow down the removal of a provider.
+func TestModelHTTPRouteTimeoutIsIndependentOfWithdrawalDrain(t *testing.T) {
+	routes := []resolver.Route{
+		{Model: "model", ClientName: "chat", Provider: "provider-a", APIFormat: "openai-chat", Path: "/v1/chat/completions"},
+		{Model: "model", ClientName: "chat", Provider: "provider-b", APIFormat: "messages", Path: "/v1/messages", APITranslationEnabled: true},
+	}
+	obj := modelHTTPRouteSet(routes, "tenant-a", "gateway", "gateway-system")
+	rules := nestedSlice(t, obj.Object, "spec", "rules")
+	if len(rules) != 6 {
+		t.Fatalf("rules = %d, want two per provider plus path and body fallback", len(rules))
+	}
+	for i := range rules {
+		if got := nestedString(t, nestedMapAt(t, rules, i), "timeouts", "request"); got != "1800s" {
+			t.Errorf("rule %d request timeout = %q, want 1800s", i, got)
+		}
+	}
+	if want := 310 * time.Second; withdrawalDrainDuration != want {
+		t.Errorf("withdrawal drain = %s, want %s", withdrawalDrainDuration, want)
+	}
+}
+
 func TestModelHTTPRouteFailsClosedWithoutTrustedSelection(t *testing.T) {
 	routes := []resolver.Route{
 		{Model: "model", ClientName: "chat", Provider: "provider-a", Endpoint: "a.example.com", APIFormat: "messages", Path: "/v1/messages", APITranslationEnabled: true},
