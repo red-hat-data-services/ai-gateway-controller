@@ -19,6 +19,7 @@ package tenant
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/util/retry"
@@ -43,6 +44,13 @@ func PayloadProcessingStatus(mtc *unstructured.Unstructured) string {
 // serving the tenant's models and reporting their status meanwhile.
 func LegacyServes(mtc *unstructured.Unstructured) bool {
 	return !UsesPraxis(mtc) || PayloadProcessingStatus(mtc) == ""
+}
+
+// praxisMayBeApplied reports whether praxis resources can exist for the tenant.
+// They are applied only after the steady claim or, for a standby next to the
+// legacy IPP, after AnnotationPraxisStandby is set.
+func praxisMayBeApplied(mtc *unstructured.Unstructured) bool {
+	return PayloadProcessingStatus(mtc) == PayloadProcessingStatusSteady || PraxisStandby(mtc) != ""
 }
 
 // EnsurePraxisMayDeploy decides whether praxis may render/apply for mtc.
@@ -100,12 +108,15 @@ func claimPraxisSteady(ctx context.Context, c client.Client, mtc *unstructured.U
 // MarkPayloadProcessingCleanupComplete is this controller's switch-off "done"
 // signal: after a full praxis-extproc cleanup, write cleanup-complete so
 // maas-controller may claim (delete to absent) and redeploy legacy IPP.
+//
+// The cleanup also removed any standby, so its marker goes with the same write.
 func MarkPayloadProcessingCleanupComplete(ctx context.Context, c client.Client, mtc *unstructured.Unstructured) error {
-	if PayloadProcessingStatus(mtc) == PayloadProcessingStatusCleanupComplete {
+	if PayloadProcessingStatus(mtc) == PayloadProcessingStatusCleanupComplete && PraxisStandby(mtc) == "" {
 		return nil
 	}
 	base := mtc.DeepCopy()
 	setPayloadProcessingStatus(mtc, PayloadProcessingStatusCleanupComplete)
+	setPraxisStandby(mtc, "", time.Time{})
 	return c.Patch(ctx, mtc, client.MergeFrom(base))
 }
 
