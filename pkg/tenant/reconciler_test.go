@@ -1705,8 +1705,9 @@ func seedPraxisOwnedForCleanup(tenantID, namespace string) []client.Object {
 func TestReconcileCleansUpAndRemovesFinalizerWhenSwitchedAwayFromPraxis(t *testing.T) {
 	scheme := mtcSchemeForTests()
 	// Explicit ipp: this tenant switched back to legacy IPP, but our
-	// finalizer from when it was praxis is still present.
-	mtc := withMTCFinalizer(newMTC("tenant-ns", "redteam", PayloadProcessingBackendIPP, "redteam", "ai-tenants"))
+	// finalizer and the steady status from when praxis served it are still
+	// present.
+	mtc := withMarker(withMTCFinalizer(newMTC("tenant-ns", "redteam", PayloadProcessingBackendIPP, "redteam", "ai-tenants")), PayloadProcessingStatusSteady)
 	aitenant := newAITenantOwner("redteam", "ai-tenants", AITenantPhaseActive, "my-gateway", "tenant-ns", "tenant-ns")
 	rec := &recorder{}
 	seed := seedPraxisOwnedForCleanup("redteam", "tenant-ns")
@@ -1932,21 +1933,26 @@ func TestReconcileDeleteKeepsFinalizerWhenOwnerAnnotationsAreLost(t *testing.T) 
 		name              string
 		aitenantName      string
 		aitenantNamespace string
+		status            string
+		standby           string
+		appliedID         string
 	}{
-		{name: "name lost", aitenantNamespace: aitenantNamespace},
-		{name: "namespace lost", aitenantName: aitenantName},
-		{name: "both lost"},
+		{name: "name lost", aitenantNamespace: aitenantNamespace, status: PayloadProcessingStatusSteady, appliedID: aitenantName},
+		{name: "namespace lost", aitenantName: aitenantName, status: PayloadProcessingStatusSteady, appliedID: aitenantName},
+		{name: "both lost", status: PayloadProcessingStatusSteady, appliedID: aitenantName},
+		{name: "both lost with a standby next to the legacy IPP", standby: PraxisStandbyStaging, appliedID: StandbyID(aitenantName)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// given
 			mtc := withMTCFinalizer(newMTC(namespace, aitenantName, PayloadProcessingBackendPraxis, tt.aitenantName, tt.aitenantNamespace))
-			setPayloadProcessingStatus(mtc, PayloadProcessingStatusSteady)
+			setPayloadProcessingStatus(mtc, tt.status)
+			setPraxisStandby(mtc, tt.standby, time.Time{})
 			now := metav1.Now()
 			mtc.SetDeletionTimestamp(&now)
 			aitenant := newAITenantOwner(aitenantName, aitenantNamespace, AITenantPhaseActive, "my-gateway", namespace, namespace)
 			rec := &recorder{}
-			objs := append([]client.Object{mtc, aitenant}, seedPraxisOwnedForCleanup(aitenantName, namespace)...)
+			objs := append([]client.Object{mtc, aitenant}, seedPraxisOwnedForCleanup(tt.appliedID, namespace)...)
 			fakeClient := fake.NewClientBuilder().WithScheme(mtcSchemeForTests()).WithObjects(objs...).WithInterceptorFuncs(rec.funcs()).Build()
 			r := &Reconciler{Client: fakeClient, APIReader: fakeClient, ManifestPath: manifestPath, Image: "img", ResyncInterval: time.Minute, DeletionTimeout: 10 * time.Minute}
 
@@ -1985,7 +1991,7 @@ func TestReconcileDeleteKeepsFinalizerWhenOwnerAnnotationsAreLost(t *testing.T) 
 
 			// then
 			_, _, deleted := rec.snapshot()
-			for _, want := range expectedCleanupNames(aitenantName) {
+			for _, want := range expectedCleanupNames(tt.appliedID) {
 				assertContains(t, deleted, want)
 			}
 			if err := fakeClient.Get(t.Context(), mtcRequest(namespace).NamespacedName, NewMaasTenantConfig()); !apierrors.IsNotFound(err) {
